@@ -1,6 +1,6 @@
 # Lahja
 
-test
+test 2
 
 **DISCLAIMER: This is alpha state software. Expect bugs.**
 
