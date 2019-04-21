@@ -1,13 +1,12 @@
 import asyncio
+from asyncio import (
+    StreamReader,
+    StreamWriter,
+)
 import functools
 import logging
-from multiprocessing.managers import (  # type: ignore # Typeshed definition is lacking `BaseProxy`
-    BaseManager,
-    BaseProxy,
-)
 import pathlib
 import pickle
-import threading
 from typing import (  # noqa: F401
     Any,
     AsyncGenerator,
@@ -28,7 +27,6 @@ import uuid
 
 from ._utils import (
     wait_for_path,
-    wait_for_path_blocking,
 )
 from .exceptions import (
     ConnectionAttemptRejected,
@@ -61,36 +59,36 @@ class ConnectionConfig(NamedTuple):
             raise TypeError("Provided `base_path` must be a directory")
 
 
-class EndpointConnector:
-    """
-    Expose the receiving queue of an :class:`~lahja.endpoint.Endpoint` so that any other
-    :class:`~lahja.endpoint.Endpoint` that wants to push events into this
-    :class:`~lahja.endpoint.Endpoint` can do so via the
-    :class:`~lahja.endpoint.ProxyEndpointConnector`.
-    """
-
-    def __init__(self, endpoint: 'Endpoint') -> None:
-        self._endpoint = endpoint
-
-    def put_nowait(self, item_and_config: Tuple[BaseEvent, Optional[BroadcastConfig]]) -> None:
-        loop = self._endpoint._loop
-        if not self._endpoint._running:
-            self._endpoint.logger.warning(
-                "Attempted to push into %s while it isn't running.",
-                self._endpoint.name
-            )
-        # We need to wrap this in `call_soon_threadsafe` since otherwise, the event loop
-        # won't pick it up until some other task moves the loop forward
-        loop.call_soon_threadsafe(self._endpoint._receiving_queue.put_nowait, item_and_config)
+class Broadcast(NamedTuple):
+    event: Union[BaseEvent, bytes]
+    config: Optional[BroadcastConfig]
 
 
-class ProxyEndpointConnector(BaseProxy):  # type: ignore # TypeShed is missing BaseProxy
-    """
-    Proxy that connects to an :class:`~lahja.endpoint.EndpointConnector`
-    """
+class RemoteEndpoint:
+    def __init__(self, reader: StreamReader, writer: StreamWriter) -> None:
+        self.writer = writer
+        self.reader = reader
 
-    def put_nowait(self, item_and_config: Tuple[BaseEvent, Optional[BroadcastConfig]]) -> None:
-        self._callmethod('put_nowait', (item_and_config,))
+    async def send_message(self, message: Broadcast) -> None:
+        await _write_message(self.writer, message)
+
+
+async def _read_message(reader: StreamReader) -> Broadcast:
+    raw_size = await reader.readexactly(4)
+    size = int.from_bytes(raw_size, 'little')
+    message = await reader.readexactly(size)
+    obj = pickle.loads(message)
+    assert isinstance(obj, Broadcast)  # maybe this should be a user-friendly error?
+    return obj
+
+
+async def _write_message(writer: StreamWriter, message: Broadcast) -> None:
+    assert isinstance(message, Broadcast)
+    pickled = pickle.dumps(message)
+    size = len(pickled)
+    writer.write(size.to_bytes(4, 'little'))
+    writer.write(pickled)
+    await writer.drain()
 
 
 class Endpoint:
@@ -114,10 +112,12 @@ class Endpoint:
     _has_snappy_support: Optional[bool] = None
 
     def __init__(self) -> None:
-        self._connected_endpoints: Dict[str, BaseProxy] = {}
+        self._connected_endpoints: Dict[str, RemoteEndpoint] = {}
         self._futures: Dict[Optional[str], asyncio.Future] = {}
         self._handler: Dict[Type[BaseEvent], List[Callable[[BaseEvent], Any]]] = {}
         self._queues: Dict[Type[BaseEvent], List[asyncio.Queue]] = {}
+
+        self._child_coros: Set[asyncio.Future] = set()
 
         self._running = False
 
@@ -168,7 +168,6 @@ class Endpoint:
 
         self._name = connection_config.name
         self._ipc_path = connection_config.path
-        self._create_external_api(self._ipc_path)
         self._loop = loop
         self._internal_loop_running = asyncio.Event(loop=self.event_loop)
         self._receiving_loop_running = asyncio.Event(loop=self.event_loop)
@@ -199,11 +198,33 @@ class Endpoint:
         """
         Await until the ``Endpoint`` is ready to receive events.
         """
+        await self._start_server()
         await asyncio.gather(
             self._receiving_loop_running.wait(),
             self._internal_loop_running.wait(),
             loop=self.event_loop
         )
+
+    async def _start_server(self) -> None:
+        await asyncio.start_unix_server(
+            self._accept_conn,
+            path=str(self.ipc_path),
+        )
+
+    async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
+        coro = asyncio.ensure_future(self._handle_client(reader, writer))
+        self._child_coros.add(coro)
+
+    async def _handle_client(self, reader: StreamReader, writer: StreamWriter) -> None:
+        while self._running and not reader.at_eof():
+            message = await _read_message(reader)
+
+            if isinstance(message, Broadcast):
+                await self._receiving_queue.put((message.event, message.config))
+            else:
+                self.logger.warning(
+                    f'[{self.ipc_path}] received unexpected message: {message}'
+                )
 
     def _compress_event(self, event: BaseEvent) -> Union[BaseEvent, bytes]:
         if self.has_snappy_support:
@@ -247,29 +268,13 @@ class Endpoint:
             (item, config) = await self._internal_queue.get()
             self._process_item(item, config)
 
-    def _create_external_api(self, ipc_path: pathlib.Path) -> None:
-
-        receiver = EndpointConnector(self)
-
-        class ConnectorManager(BaseManager):
-            pass
-
-        ConnectorManager.register('get_connector', callable=lambda: receiver)  # type: ignore
-
-        manager = ConnectorManager(address=str(ipc_path))  # type: ignore
-        server = manager.get_server()   # type: ignore
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-
     def connect_to_endpoints_blocking(self, *endpoints: ConnectionConfig, timeout: int=30) -> None:
         """
         Connect to the given endpoints and block until the connection to every endpoint is
         established. Raises a ``TimeoutError`` if connections do not become available within
         ``timeout`` seconds (default 30 seconds).
         """
-        self._throw_if_already_connected(*endpoints)
-        for endpoint in endpoints:
-            wait_for_path_blocking(endpoint.path, timeout)
-            self._connect_if_not_already_connected(endpoint)
+        raise NotImplementedError()
 
     async def connect_to_endpoints(self, *endpoints: ConnectionConfig) -> None:
         """
@@ -291,28 +296,19 @@ class Endpoint:
 
     async def _await_connect_to_endpoint(self, endpoint: ConnectionConfig) -> None:
         await wait_for_path(endpoint.path)
-        self._connect_if_not_already_connected(endpoint)
+        await self.connect_to_endpoint(endpoint)
 
-    def _connect_if_not_already_connected(self, endpoint: ConnectionConfig) -> None:
-
-        if endpoint.name in self._connected_endpoints.keys():
+    async def connect_to_endpoint(self, config: ConnectionConfig) -> None:
+        if config.name in self._connected_endpoints.keys():
             self.logger.warning(
                 "Tried to connect to %s but we are already connected to that Endpoint",
-                endpoint.name
+                config.name
             )
             return
 
-        class ConnectorManager(BaseManager):
-            pass
-
-        ConnectorManager.register(  # type: ignore
-            'get_connector',
-            proxytype=ProxyEndpointConnector
-        )
-
-        manager = ConnectorManager(address=str(endpoint.path))  # type: ignore
-        manager.connect()
-        self._connected_endpoints[endpoint.name] = manager.get_connector()  # type: ignore
+        reader, writer = await asyncio.open_unix_connection(str(config.path))
+        remote = RemoteEndpoint(reader, writer)
+        self._connected_endpoints[config.name] = remote
 
     def is_connected_to(self, endpoint_name: str) -> bool:
         return endpoint_name in self._connected_endpoints
@@ -355,6 +351,8 @@ class Endpoint:
         self._running = False
         self._receiving_queue.put_nowait((TRANSPARENT_EVENT, None))
         self._internal_queue.put_nowait((TRANSPARENT_EVENT, None))
+        for coro in self._child_coros:
+            coro.cancel()
 
     def broadcast(self, item: BaseEvent, config: Optional[BroadcastConfig] = None) -> None:
         """
@@ -371,10 +369,10 @@ class Endpoint:
         else:
             # Broadcast to every connected Endpoint that is allowed to receive the event
             compressed_item = self._compress_event(item)
-            for name, connector in self._connected_endpoints.items():
+            for name, remote in self._connected_endpoints.items():
                 allowed = (config is None) or config.allowed_to_receive(name)
                 if allowed:
-                    connector.put_nowait((compressed_item, config))
+                    asyncio.ensure_future(remote.send_message(Broadcast(compressed_item, config)))
 
     TResponse = TypeVar('TResponse', bound=BaseEvent)
 

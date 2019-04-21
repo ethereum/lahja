@@ -32,3 +32,5 @@ async def test_can_stop(
     first_endpoint.stop()
 
     second_endpoint.broadcast(DummyResponse(None))
+
+    second_endpoint.stop()
