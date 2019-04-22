@@ -3,6 +3,7 @@ import asyncio
 import multiprocessing
 import os
 import signal
+import time
 
 from lahja import (
     ConnectionConfig,
@@ -85,5 +86,7 @@ if __name__ == "__main__":
         asyncio.get_event_loop().stop()
 
     reporter.start()
+    time.sleep(0.1)  # give the consumers time to connect
+
     driver.start()
     asyncio.get_event_loop().run_until_complete(shutdown())

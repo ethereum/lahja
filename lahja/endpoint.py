@@ -5,8 +5,12 @@ from asyncio import (
 )
 import functools
 import logging
+import os
 import pathlib
 import pickle
+from types import (
+    TracebackType,
+)
 from typing import (  # noqa: F401
     Any,
     AsyncGenerator,
@@ -107,6 +111,8 @@ class Endpoint:
     _internal_queue: asyncio.Queue
     _internal_loop_running: asyncio.Event
 
+    _server_running: asyncio.Event
+
     _loop: asyncio.AbstractEventLoop
 
     _has_snappy_support: Optional[bool] = None
@@ -171,6 +177,7 @@ class Endpoint:
         self._loop = loop
         self._internal_loop_running = asyncio.Event(loop=self.event_loop)
         self._receiving_loop_running = asyncio.Event(loop=self.event_loop)
+        self._server_running = asyncio.Event(loop=self.event_loop)
         self._internal_queue = asyncio.Queue(loop=self.event_loop)
         self._receiving_queue = asyncio.Queue(loop=self.event_loop)
 
@@ -179,6 +186,7 @@ class Endpoint:
         asyncio.gather(
             asyncio.ensure_future(self._connect_receiving_queue(), loop=self.event_loop),
             asyncio.ensure_future(self._connect_internal_queue(), loop=self.event_loop),
+            asyncio.ensure_future(self._start_server(), loop=self.event_loop),
             loop=self.event_loop
         )
 
@@ -198,18 +206,19 @@ class Endpoint:
         """
         Await until the ``Endpoint`` is ready to receive events.
         """
-        await self._start_server()
         await asyncio.gather(
             self._receiving_loop_running.wait(),
             self._internal_loop_running.wait(),
+            self._server_running.wait(),
             loop=self.event_loop
         )
 
     async def _start_server(self) -> None:
-        await asyncio.start_unix_server(
+        self._server = await asyncio.start_unix_server(
             self._accept_conn,
             path=str(self.ipc_path),
         )
+        self._server_running.set()
 
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
         coro = asyncio.ensure_future(self._handle_client(reader, writer))
@@ -353,6 +362,17 @@ class Endpoint:
         self._internal_queue.put_nowait((TRANSPARENT_EVENT, None))
         for coro in self._child_coros:
             coro.cancel()
+        self._server.close()
+        os.unlink(self.ipc_path)
+
+    def __enter__(self) -> 'Endpoint':
+        return self
+
+    def __exit__(self,
+                 exc_type: Optional[Type[BaseException]],
+                 exc_value: Optional[BaseException],
+                 exc_tb: Optional[TracebackType]) -> None:
+        self.stop()
 
     def broadcast(self, item: BaseEvent, config: Optional[BroadcastConfig] = None) -> None:
         """
