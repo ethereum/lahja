@@ -5,6 +5,7 @@ from asyncio import (
     StreamWriter,
 )
 import functools
+import itertools
 import logging
 import os
 import pathlib
@@ -494,25 +495,24 @@ class Endpoint:
             self._queues[event_type] = []
 
         self._queues[event_type].append(queue)
-        i = None if num_events is None else 0
-        while True:
-            try:
-                yield await queue.get()
-            except GeneratorExit:
-                self._queues[event_type].remove(queue)
-                break
-            except asyncio.CancelledError:
-                self._queues[event_type].remove(queue)
-                break
-            else:
-                if i is None:
-                    continue
 
-                i += 1
+        if num_events is None:
+            # loop forever
+            iterations = itertools.repeat(True)
+        else:
+            iterations = itertools.repeat(True, num_events)
 
-                if i >= cast(int, num_events):
-                    self._queues[event_type].remove(queue)
+        try:
+            for _ in iterations:
+                try:
+                    yield await queue.get()
+                except GeneratorExit:
                     break
+                except asyncio.CancelledError:
+                    break
+        finally:
+            self._queues[event_type].remove(queue)
+
 
     TWaitForEvent = TypeVar('TWaitForEvent', bound=BaseEvent)
 
