@@ -136,6 +136,7 @@ class Endpoint:
 
     def __init__(self) -> None:
         self._outbound_connections: Dict[str, RemoteEndpoint] = {}
+        self._inbound_connections: Set[RemoteEndpoint] = set()
         self._futures: Dict[Optional[str], asyncio.Future] = {}
         self._handler: Dict[Type[BaseEvent], List[Callable[[BaseEvent], Any]]] = {}
         self._queues: Dict[Type[BaseEvent], List[asyncio.Queue]] = {}
@@ -240,19 +241,23 @@ class Endpoint:
 
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
         remote = RemoteEndpoint(reader, writer)
+        self._inbound_connections.add(remote)
         coro = asyncio.ensure_future(self._handle_client(remote))
         self._child_coros.add(coro)
 
     async def _handle_client(self, remote: RemoteEndpoint) -> None:
-        while self._running and remote.more_to_read:
-            message = await remote.read_message()
+        try:
+            while self._running and remote.more_to_read:
+                message = await remote.read_message()
 
-            if isinstance(message, Broadcast):
-                await self._receiving_queue.put((message.event, message.config))
-            else:
-                self.logger.warning(
-                    f'[{self.ipc_path}] received unexpected message: {message}'
-                )
+                if isinstance(message, Broadcast):
+                    await self._receiving_queue.put((message.event, message.config))
+                else:
+                    self.logger.warning(
+                        f'[{self.ipc_path}] received unexpected message: {message}'
+                    )
+        finally:
+            self._inbound_connections.remove(remote)
 
     def _compress_event(self, event: BaseEvent) -> Union[BaseEvent, bytes]:
         if self.has_snappy_support:
