@@ -179,13 +179,56 @@ class InboundConnection:
         # TODO: also block until it confirms receipt
 
 
-class OutbountConnection:
+class OutboundConnection:
     """
     An Endpoint this Endpoint has connected to. It sends SubscriptionsUpdated messages
     to this Endpoint.
     """
     def __init__(self, conn: Connection) -> None:
         self.conn = conn
+        self.subscribed_messages: Set[Type[BaseEvent]] = set()
+
+        self._coro = None
+        self._logger: logging.Logger = None
+
+    @property
+    def logger(self) -> logging.Logger:
+        if self._logger is None:
+            self._logger = logging.getLogger('lahja.endpoint.InboundConnection')
+
+        return self._logger
+
+    @staticmethod
+    def create(conn: Connection) -> 'OutboundConnection':
+        remote = OutboundConnection(conn)
+        coro = asyncio.ensure_future(remote.run())
+        remote._coro = coro
+        return remote
+
+    def stop(self) -> None:
+        if self._coro:
+            self._coro.cancel()
+
+    async def run(self) -> None:
+        while self.conn.more_to_read:
+            message = await self.conn.read_message()
+
+            if isinstance(message, SubscriptionsUpdated):
+                self.logger.debug(f'remote subscription updated: {message.subscriptions}')
+                self.subscribed_messages = message.subscriptions
+            else:
+                self.logger.warning(
+                    f'received unexpected message: {message}'
+                )
+        # TOOD: also remove ourselves from _outbound_connections?
+
+    async def send_message(self, message: Message) -> None:
+        await self.conn.send_message(message)
+
+        # TODO:
+        # is_response = config is not None and config.filter_event_id
+        # passes_config = config is not None and config.allowed_to_receive(remote_name)
+        # passes_filter = type(item) in remote.event_filter
 
 
 class Endpoint:
@@ -211,13 +254,11 @@ class Endpoint:
     _has_snappy_support: Optional[bool] = None
 
     def __init__(self) -> None:
-        self._outbound_connections: Dict[str, Connection] = {}
+        self._outbound_connections: Dict[str, OutboundConnection] = {}
         self._inbound_connections: Set[InboundConnection] = set()
         self._futures: Dict[Optional[str], asyncio.Future] = {}
         self._handler: Dict[Type[BaseEvent], List[Callable[[BaseEvent], Any]]] = {}
         self._queues: Dict[Type[BaseEvent], List[asyncio.Queue]] = {}
-
-        self._child_coros: Set[asyncio.Future] = set()
 
         self._running = False
         self._loop = None
@@ -417,24 +458,9 @@ class Endpoint:
             )
             return
 
-        remote = await Connection.connect_to(str(config.path))
+        conn = await Connection.connect_to(str(config.path))
+        remote = OutboundConnection.create(conn)
         self._outbound_connections[config.name] = remote
-        # coro = asyncio.ensure_future(self._listen_for_updates(remote))
-        # self._child_coros.add(coro)
-
-    async def _listen_for_updates(self, remote: Connection) -> None:
-        # TODO: maybe _handle_server is better, for symmetry?
-        while self._running and remote.more_to_read:
-            message = await remote.read_message()
-
-            if isinstance(message, SubscriptionsUpdated):
-                self.logger.debug(f'remote subscription updated: {message.subscriptions}')
-                # remote.event_filter = message.subscriptions
-            else:
-                self.logger.warning(
-                    f'[{self.ipc_path}] received unexpected message: {message}'
-                )
-        # TOOD: also remove ourselves from _outbound_connections
 
     def is_connected_to(self, endpoint_name: str) -> bool:
         return endpoint_name in self._outbound_connections
@@ -479,8 +505,8 @@ class Endpoint:
         self._internal_queue.put_nowait((TRANSPARENT_EVENT, None))
         for connection in self._inbound_connections:
             connection.stop()
-        for coro in self._child_coros:
-            coro.cancel()
+        for connection in self._outbound_connections.values():
+            connection.stop()
         self._server.close()
         os.unlink(self.ipc_path)
 
@@ -513,31 +539,6 @@ class Endpoint:
             allowed = (config is None) or config.allowed_to_receive(name)
             if allowed:
                 await remote.send_message(Broadcast(compressed_item, config))
-
-        return
-
-        # Broadcast to every connected Endpoint that is allowed to receive the event
-        compressed_item = self._compress_event(item)
-        for name, remote in self._outbound_connections.items():
-            if Endpoint._can_send_message_to_remote(item, config, name, remote):
-                await remote.send_message(Broadcast(compressed_item, config))
-
-    @staticmethod
-    def _can_send_message_to_remote(item: BaseEvent,
-                                    config: Optional[BroadcastConfig],
-                                    remote_name: str,
-                                    remote: Connection) -> bool:
-        is_response = config is not None and config.filter_event_id
-        passes_config = config is not None and config.allowed_to_receive(remote_name)
-        # passes_filter = type(item) in remote.event_filter
-
-        if not passes_config:
-            return False
-
-        return True
-
-        if is_response or passes_filter:
-            return True
 
     TResponse = TypeVar('TResponse', bound=BaseEvent)
 
