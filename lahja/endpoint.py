@@ -73,9 +73,14 @@ class RemoteEndpoint:
     def __init__(self, reader: StreamReader, writer: StreamWriter) -> None:
         self.writer = writer
         self.reader = reader
+        self._drain_lock = asyncio.Lock()
 
     async def send_message(self, message: Broadcast) -> None:
         await _write_message(self.writer, message)
+        async with self._drain_lock:
+            # Use a lock to serialize drain() calls. Circumvents this bug:
+            # https://bugs.python.org/issue29930
+            await self.writer.drain()
 
 
 async def _read_message(reader: StreamReader) -> Broadcast:
@@ -93,7 +98,6 @@ async def _write_message(writer: StreamWriter, message: Broadcast) -> None:
     size = len(pickled)
     writer.write(size.to_bytes(4, 'little'))
     writer.write(pickled)
-    await writer.drain()
 
 
 class Endpoint:
