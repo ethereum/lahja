@@ -260,6 +260,15 @@ class Endpoint:
         finally:
             self._inbound_connections.remove(remote)
 
+    @property
+    def subscribed_events(self) -> Set[Type[BaseEvent]]:
+        "Return the set of events this Endpoint is currently listening for"
+        return set(self._handler.keys()) | set(self._queues.keys())
+
+    def _notify_subscriptions_changed(self) -> None:
+        "Tell all inbound connections of our new subscriptions"
+        pass
+
     def _compress_event(self, event: BaseEvent) -> Union[BaseEvent, bytes]:
         if self.has_snappy_support:
             import snappy
@@ -475,8 +484,13 @@ class Endpoint:
         casted_handler = cast(Callable[[BaseEvent], Any], handler)
 
         self._handler[event_type].append(casted_handler)
+        self._notify_subscriptions_changed()
 
-        return Subscription(lambda: self._handler[event_type].remove(casted_handler))
+        def remove() -> None:
+            self._handler[event_type].remove(casted_handler)
+            self._notify_subscriptions_changed()
+
+        return Subscription(remove)
 
     TStreamEvent = TypeVar('TStreamEvent', bound=BaseEvent)
 
@@ -495,6 +509,7 @@ class Endpoint:
             self._queues[event_type] = []
 
         self._queues[event_type].append(queue)
+        self._notify_subscriptions_changed()
 
         if num_events is None:
             # loop forever
@@ -512,7 +527,7 @@ class Endpoint:
                     break
         finally:
             self._queues[event_type].remove(queue)
-
+            self._notify_subscriptions_changed()
 
     TWaitForEvent = TypeVar('TWaitForEvent', bound=BaseEvent)
 
