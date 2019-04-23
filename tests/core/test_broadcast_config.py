@@ -23,12 +23,12 @@ async def test_broadcasts_to_all_endpoints(
 
     tracker = Tracker()
 
-    endpoint1.subscribe(
+    await endpoint1.subscribe(
         DummyRequestPair,
         tracker.track_and_broadcast_dummy(1, endpoint1)
     )
 
-    endpoint2.subscribe(
+    await endpoint2.subscribe(
         DummyRequestPair,
         tracker.track_and_broadcast_dummy(2, endpoint2)
     )
@@ -55,12 +55,12 @@ async def test_broadcasts_to_specific_endpoint(
 
     tracker = Tracker()
 
-    endpoint1.subscribe(
+    await endpoint1.subscribe(
         DummyRequestPair,
         tracker.track_and_broadcast_dummy(1, endpoint1)
     )
 
-    endpoint2.subscribe(
+    await endpoint2.subscribe(
         DummyRequestPair,
         tracker.track_and_broadcast_dummy(2, endpoint1)
     )

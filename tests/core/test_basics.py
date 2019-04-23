@@ -18,7 +18,7 @@ from lahja import (
 
 @pytest.mark.asyncio
 async def test_request(endpoint: Endpoint) -> None:
-    endpoint.subscribe(
+    await endpoint.subscribe(
         DummyRequestPair,
         lambda ev: cast(None, asyncio.ensure_future(endpoint.broadcast(
             # Accessing `ev.property_of_dummy_request_pair` here allows us to validate
@@ -50,7 +50,7 @@ async def test_request_can_get_cancelled(endpoint: Endpoint) -> None:
 
 @pytest.mark.asyncio
 async def test_response_must_match(endpoint: Endpoint) -> None:
-    endpoint.subscribe(
+    await endpoint.subscribe(
         DummyRequestPair,
         lambda ev: cast(None, asyncio.ensure_future(endpoint.broadcast(
             # We intentionally broadcast an unexpected response. Mypy can't catch

@@ -341,9 +341,10 @@ class Endpoint:
         "Return the set of events this Endpoint is currently listening for"
         return set(self._handler.keys()) | set(self._queues.keys())
 
-    def _notify_subscriptions_changed(self) -> None:
+    async def _notify_subscriptions_changed(self) -> None:
         "Tell all inbound connections of our new subscriptions"
-        pass
+        for inbound_connection in self._inbound_connections:
+            await inbound_connection.notify_subscriptions_updated(self.subscribed_events)
 
     def _compress_event(self, event: BaseEvent) -> Union[BaseEvent, bytes]:
         if self.has_snappy_support:
@@ -550,9 +551,9 @@ class Endpoint:
         except asyncio.CancelledError:
             self._futures.pop(id, None)
 
-    def subscribe(self,
-                  event_type: Type[TSubscribeEvent],
-                  handler: Callable[[TSubscribeEvent], None]) -> Subscription:
+    async def subscribe(self,
+                        event_type: Type[TSubscribeEvent],
+                        handler: Callable[[TSubscribeEvent], None]) -> Subscription:
         """
         Subscribe to receive updates for any event that matches the specified event type.
         A handler is passed as a second argument an :class:`~lahja.misc.Subscription` is returned
@@ -564,11 +565,15 @@ class Endpoint:
         casted_handler = cast(Callable[[BaseEvent], Any], handler)
 
         self._handler[event_type].append(casted_handler)
-        self._notify_subscriptions_changed()
+        await self._notify_subscriptions_changed()
 
         def remove() -> None:
             self._handler[event_type].remove(casted_handler)
-            self._notify_subscriptions_changed()
+            # this is asynchronous because that's a better user experience than making
+            # the user `await subscription.remote()`. This means this Endpoint will keep
+            # getting events for a little while after it stops listening for them, but
+            # that's a performance problem, not a correctness problem.
+            asyncio.ensure_future(self._notify_subscriptions_changed())
 
         return Subscription(remove)
 
@@ -589,7 +594,7 @@ class Endpoint:
             self._queues[event_type] = []
 
         self._queues[event_type].append(queue)
-        self._notify_subscriptions_changed()
+        await self._notify_subscriptions_changed()
 
         if num_events is None:
             # loop forever
@@ -607,7 +612,7 @@ class Endpoint:
                     break
         finally:
             self._queues[event_type].remove(queue)
-            self._notify_subscriptions_changed()
+            await self._notify_subscriptions_changed()
 
     TWaitForEvent = TypeVar('TWaitForEvent', bound=BaseEvent)
 
