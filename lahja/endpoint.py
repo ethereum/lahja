@@ -135,7 +135,7 @@ class Endpoint:
     _has_snappy_support: Optional[bool] = None
 
     def __init__(self) -> None:
-        self._connected_endpoints: Dict[str, RemoteEndpoint] = {}
+        self._outbound_connections: Dict[str, RemoteEndpoint] = {}
         self._futures: Dict[Optional[str], asyncio.Future] = {}
         self._handler: Dict[Type[BaseEvent], List[Callable[[BaseEvent], Any]]] = {}
         self._queues: Dict[Type[BaseEvent], List[asyncio.Queue]] = {}
@@ -276,7 +276,7 @@ class Endpoint:
                 raise ConnectionAttemptRejected(
                     f"Trying to connect to {config.name} twice. Names must be uniqe."
                 )
-            elif config.name in self._connected_endpoints.keys():
+            elif config.name in self._outbound_connections.keys():
                 raise ConnectionAttemptRejected(
                     f"Already connected to {config.name} at {config.path}. Names must be unique."
                 )
@@ -330,7 +330,7 @@ class Endpoint:
         await self.connect_to_endpoint(endpoint)
 
     async def connect_to_endpoint(self, config: ConnectionConfig) -> None:
-        if config.name in self._connected_endpoints.keys():
+        if config.name in self._outbound_connections.keys():
             self.logger.warning(
                 "Tried to connect to %s but we are already connected to that Endpoint",
                 config.name
@@ -338,10 +338,10 @@ class Endpoint:
             return
 
         remote = await RemoteEndpoint.connect_to(str(config.path))
-        self._connected_endpoints[config.name] = remote
+        self._outbound_connections[config.name] = remote
 
     def is_connected_to(self, endpoint_name: str) -> bool:
-        return endpoint_name in self._connected_endpoints
+        return endpoint_name in self._outbound_connections
 
     def _process_item(self, item: BaseEvent, config: BroadcastConfig) -> None:
         if item is TRANSPARENT_EVENT:
@@ -410,7 +410,7 @@ class Endpoint:
         else:
             # Broadcast to every connected Endpoint that is allowed to receive the event
             compressed_item = self._compress_event(item)
-            for name, remote in self._connected_endpoints.items():
+            for name, remote in self._outbound_connections.items():
                 allowed = (config is None) or config.allowed_to_receive(name)
                 if allowed:
                     await remote.send_message(Broadcast(compressed_item, config))
