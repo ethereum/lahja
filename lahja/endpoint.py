@@ -90,7 +90,6 @@ class RemoteEndpoint:
         self.writer = writer
         self.reader = reader
         self._drain_lock = asyncio.Lock()
-        self.event_filter: Set[Type[BaseEvent]] = set()
 
     @staticmethod
     async def connect_to(path: str) -> 'RemoteEndpoint':
@@ -98,9 +97,6 @@ class RemoteEndpoint:
         return RemoteEndpoint(reader, writer)
 
     async def send_message(self, message: Message) -> None:
-        is_response = message.config is not None and message.config.filter_event_id
-        item_allowed = type(message)
-
         await _write_message(self.writer, message)
         async with self._drain_lock:
             # Use a lock to serialize drain() calls. Circumvents this bug:
@@ -261,7 +257,7 @@ class Endpoint:
 
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
         remote = RemoteEndpoint(reader, writer)
-        await remote.send_message(SubscriptionsUpdated(self.subscribed_events))
+        # await remote.send_message(SubscriptionsUpdated(self.subscribed_events))
         self._inbound_connections.add(remote)
         coro = asyncio.ensure_future(self._handle_client(remote))
         self._child_coros.add(coro)
@@ -374,8 +370,8 @@ class Endpoint:
 
         remote = await RemoteEndpoint.connect_to(str(config.path))
         self._outbound_connections[config.name] = remote
-        coro = asyncio.ensure_future(self._listen_for_updates(remote))
-        self._child_coros.add(coro)
+        # coro = asyncio.ensure_future(self._listen_for_updates(remote))
+        # self._child_coros.add(coro)
 
     async def _listen_for_updates(self, remote: RemoteEndpoint) -> None:
         # TODO: maybe _handle_server is better, for symmetry?
@@ -384,7 +380,7 @@ class Endpoint:
 
             if isinstance(message, SubscriptionsUpdated):
                 self.logger.debug(f'remote subscription updated: {message.subscriptions}')
-                remote.event_filter = message.subscriptions
+                # remote.event_filter = message.subscriptions
             else:
                 self.logger.warning(
                     f'[{self.ipc_path}] received unexpected message: {message}'
@@ -463,6 +459,15 @@ class Endpoint:
         # Broadcast to every connected Endpoint that is allowed to receive the event
         compressed_item = self._compress_event(item)
         for name, remote in self._outbound_connections.items():
+            allowed = (config is None) or config.allowed_to_receive(name)
+            if allowed:
+                await remote.send_message(Broadcast(compressed_item, config))
+
+        return
+
+        # Broadcast to every connected Endpoint that is allowed to receive the event
+        compressed_item = self._compress_event(item)
+        for name, remote in self._outbound_connections.items():
             if Endpoint._can_send_message_to_remote(item, config, name, remote):
                 await remote.send_message(Broadcast(compressed_item, config))
 
@@ -473,10 +478,12 @@ class Endpoint:
                                     remote: RemoteEndpoint) -> bool:
         is_response = config is not None and config.filter_event_id
         passes_config = config is not None and config.allowed_to_receive(remote_name)
-        passes_filter = type(item) in remote.event_filter
+        # passes_filter = type(item) in remote.event_filter
 
         if not passes_config:
             return False
+
+        return True
 
         if is_response or passes_filter:
             return True
