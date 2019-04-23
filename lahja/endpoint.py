@@ -128,6 +128,66 @@ async def _write_message(writer: StreamWriter, message: Message) -> None:
     writer.write(pickled)
 
 
+MessageCallback = Callable[[BaseEvent], None]
+
+
+class InboundConnection:
+    """
+    Other endpoints which have connected to this Endpint. SubscriptionsUpdated messages
+    are sent to it in order to tell it what to send.
+    """
+    def __init__(self, conn: Connection, new_msg_func: MessageCallback) -> None:
+        self.conn = conn
+        self.new_msg_func = new_msg_func
+
+        self._coro = None
+        self._logger: logging.Logger = None
+
+    @property
+    def logger(self) -> logging.Logger:
+        if self._logger is None:
+            self._logger = logging.getLogger('lahja.endpoint.InboundConnection')
+
+        return self._logger
+
+    @staticmethod
+    def create(conn: Connection, new_msg_func: MessageCallback) -> 'InboundConnection':
+        remote = InboundConnection(conn, new_msg_func)
+        coro = asyncio.ensure_future(remote.run())
+        remote._coro = coro
+        return remote
+
+    def stop(self) -> None:
+        if self._coro:
+            self._coro.cancel()
+
+    async def run(self) -> None:
+        # TOOD: possibly notify Endpoint when we quit
+        while self.conn.more_to_read:
+            message = await self.conn.read_message()
+
+            if isinstance(message, Message):
+                self.new_msg_func(message)
+            else:
+                # TODO: could we somehow get the name?
+                self.logger.warning(f'received unexpected message: {message}')
+
+    async def notify_subscriptions_updated(self,
+                                           subscriptions: Set[Type[BaseEvent]],
+                                           block: bool = True) -> None:
+        await self.conn.send_message(SubscriptionsUpdated(subscriptions))
+        # TODO: also block until it confirms receipt
+
+
+class OutbountConnection:
+    """
+    An Endpoint this Endpoint has connected to. It sends SubscriptionsUpdated messages
+    to this Endpoint.
+    """
+    def __init__(self, conn: Connection) -> None:
+        self.conn = conn
+
+
 class Endpoint:
     """
     The :class:`~lahja.endpoint.Endpoint` enables communication between different processes
@@ -152,7 +212,7 @@ class Endpoint:
 
     def __init__(self) -> None:
         self._outbound_connections: Dict[str, Connection] = {}
-        self._inbound_connections: Set[Connection] = set()
+        self._inbound_connections: Set[InboundConnection] = set()
         self._futures: Dict[Optional[str], asyncio.Future] = {}
         self._handler: Dict[Type[BaseEvent], List[Callable[[BaseEvent], Any]]] = {}
         self._queues: Dict[Type[BaseEvent], List[asyncio.Queue]] = {}
@@ -255,26 +315,15 @@ class Endpoint:
         )
         self._server_running.set()
 
+    def receive_message(self, message: Message) -> None:
+        self._receiving_queue.put_nowait((message.event, message.config))
+
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
-        remote = Connection(reader, writer)
-        # await remote.send_message(SubscriptionsUpdated(self.subscribed_events))
+        conn = Connection(reader, writer)
+        remote = InboundConnection.create(conn, self.receive_message)
+        # await remote.notify_subscriptions_updated(self.subscribed_events)
         self._inbound_connections.add(remote)
-        coro = asyncio.ensure_future(self._handle_client(remote))
-        self._child_coros.add(coro)
-
-    async def _handle_client(self, remote: Connection) -> None:
-        try:
-            while self._running and remote.more_to_read:
-                message = await remote.read_message()
-
-                if isinstance(message, Message):
-                    await self._receiving_queue.put((message.event, message.config))
-                else:
-                    self.logger.warning(
-                        f'[{self.ipc_path}] received unexpected message: {message}'
-                    )
-        finally:
-            self._inbound_connections.remove(remote)
+        # TODO: possibly remove from _inbound_connections when it exists
 
     @property
     def subscribed_events(self) -> Set[Type[BaseEvent]]:
@@ -428,6 +477,8 @@ class Endpoint:
         self._running = False
         self._receiving_queue.put_nowait((TRANSPARENT_EVENT, None))
         self._internal_queue.put_nowait((TRANSPARENT_EVENT, None))
+        for connection in self._inbound_connections:
+            connection.stop()
         for coro in self._child_coros:
             coro.cancel()
         self._server.close()
