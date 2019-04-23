@@ -140,26 +140,11 @@ class InboundConnection:
         self.conn = conn
         self.new_msg_func = new_msg_func
 
-        self._coro = None
-        self._logger: logging.Logger = None
-
-    @property
-    def logger(self) -> logging.Logger:
-        if self._logger is None:
-            self._logger = logging.getLogger('lahja.endpoint.InboundConnection')
-
-        return self._logger
-
-    @staticmethod
-    def create(conn: Connection, new_msg_func: MessageCallback) -> 'InboundConnection':
-        remote = InboundConnection(conn, new_msg_func)
-        coro = asyncio.ensure_future(remote.run())
-        remote._coro = coro
-        return remote
+        self._coro = asyncio.ensure_future(self.run())
+        self.logger = logging.getLogger('lahja.endpoint.InboundConnection')
 
     def stop(self) -> None:
-        if self._coro:
-            self._coro.cancel()
+        self._coro.cancel()
 
     async def run(self) -> None:
         # TOOD: possibly notify Endpoint when we quit
@@ -188,26 +173,11 @@ class OutboundConnection:
         self.conn = conn
         self.subscribed_messages: Set[Type[BaseEvent]] = set()
 
-        self._coro = None
-        self._logger: logging.Logger = None
-
-    @property
-    def logger(self) -> logging.Logger:
-        if self._logger is None:
-            self._logger = logging.getLogger('lahja.endpoint.InboundConnection')
-
-        return self._logger
-
-    @staticmethod
-    def create(conn: Connection) -> 'OutboundConnection':
-        remote = OutboundConnection(conn)
-        coro = asyncio.ensure_future(remote.run())
-        remote._coro = coro
-        return remote
+        self._coro = asyncio.ensure_future(self.run())
+        self.logger: logging.getLogger('lahja.endpoint.OutboundConnection')
 
     def stop(self) -> None:
-        if self._coro:
-            self._coro.cancel()
+        self._coro.cancel()
 
     async def run(self) -> None:
         while self.conn.more_to_read:
@@ -361,7 +331,7 @@ class Endpoint:
 
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
         conn = Connection(reader, writer)
-        remote = InboundConnection.create(conn, self.receive_message)
+        remote = InboundConnection(conn, self.receive_message)
         # await remote.notify_subscriptions_updated(self.subscribed_events)
         self._inbound_connections.add(remote)
         # TODO: possibly remove from _inbound_connections when it exists
@@ -459,7 +429,7 @@ class Endpoint:
             return
 
         conn = await Connection.connect_to(str(config.path))
-        remote = OutboundConnection.create(conn)
+        remote = OutboundConnection(conn)
         self._outbound_connections[config.name] = remote
 
     def is_connected_to(self, endpoint_name: str) -> bool:
