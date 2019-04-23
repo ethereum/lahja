@@ -85,16 +85,16 @@ class SubscriptionsUpdated(NamedTuple):
 Message.register(SubscriptionsUpdated)
 
 
-class RemoteEndpoint:
+class Connection:
     def __init__(self, reader: StreamReader, writer: StreamWriter) -> None:
         self.writer = writer
         self.reader = reader
         self._drain_lock = asyncio.Lock()
 
     @staticmethod
-    async def connect_to(path: str) -> 'RemoteEndpoint':
+    async def connect_to(path: str) -> 'Connection':
         reader, writer = await asyncio.open_unix_connection(path)
-        return RemoteEndpoint(reader, writer)
+        return Connection(reader, writer)
 
     async def send_message(self, message: Message) -> None:
         await _write_message(self.writer, message)
@@ -151,8 +151,8 @@ class Endpoint:
     _has_snappy_support: Optional[bool] = None
 
     def __init__(self) -> None:
-        self._outbound_connections: Dict[str, RemoteEndpoint] = {}
-        self._inbound_connections: Set[RemoteEndpoint] = set()
+        self._outbound_connections: Dict[str, Connection] = {}
+        self._inbound_connections: Set[Connection] = set()
         self._futures: Dict[Optional[str], asyncio.Future] = {}
         self._handler: Dict[Type[BaseEvent], List[Callable[[BaseEvent], Any]]] = {}
         self._queues: Dict[Type[BaseEvent], List[asyncio.Queue]] = {}
@@ -256,13 +256,13 @@ class Endpoint:
         self._server_running.set()
 
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
-        remote = RemoteEndpoint(reader, writer)
+        remote = Connection(reader, writer)
         # await remote.send_message(SubscriptionsUpdated(self.subscribed_events))
         self._inbound_connections.add(remote)
         coro = asyncio.ensure_future(self._handle_client(remote))
         self._child_coros.add(coro)
 
-    async def _handle_client(self, remote: RemoteEndpoint) -> None:
+    async def _handle_client(self, remote: Connection) -> None:
         try:
             while self._running and remote.more_to_read:
                 message = await remote.read_message()
@@ -368,12 +368,12 @@ class Endpoint:
             )
             return
 
-        remote = await RemoteEndpoint.connect_to(str(config.path))
+        remote = await Connection.connect_to(str(config.path))
         self._outbound_connections[config.name] = remote
         # coro = asyncio.ensure_future(self._listen_for_updates(remote))
         # self._child_coros.add(coro)
 
-    async def _listen_for_updates(self, remote: RemoteEndpoint) -> None:
+    async def _listen_for_updates(self, remote: Connection) -> None:
         # TODO: maybe _handle_server is better, for symmetry?
         while self._running and remote.more_to_read:
             message = await remote.read_message()
@@ -475,7 +475,7 @@ class Endpoint:
     def _can_send_message_to_remote(item: BaseEvent,
                                     config: Optional[BroadcastConfig],
                                     remote_name: str,
-                                    remote: RemoteEndpoint) -> bool:
+                                    remote: Connection) -> bool:
         is_response = config is not None and config.filter_event_id
         passes_config = config is not None and config.allowed_to_receive(remote_name)
         # passes_filter = type(item) in remote.event_filter
