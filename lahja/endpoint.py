@@ -1,3 +1,4 @@
+import abc
 import asyncio
 from asyncio import (
     AbstractEventLoop,
@@ -65,9 +66,23 @@ class ConnectionConfig(NamedTuple):
             raise TypeError("Provided `base_path` must be a directory")
 
 
+class Message(metaclass=abc.ABCMeta):
+    """
+    NamedTuple breaks multiple inheritance. register() allows isinstance(obj, Message) to
+    work without dropping NamedTuple.
+    """
+    pass
+
+
 class Broadcast(NamedTuple):
     event: Union[BaseEvent, bytes]
     config: Optional[BroadcastConfig]
+Message.register(Broadcast)
+
+
+class SubscriptionsUpdated(NamedTuple):
+    subscriptions: Set[Type[BaseEvent]]
+Message.register(SubscriptionsUpdated)
 
 
 class RemoteEndpoint:
@@ -75,20 +90,24 @@ class RemoteEndpoint:
         self.writer = writer
         self.reader = reader
         self._drain_lock = asyncio.Lock()
+        self.event_filter: Set[Type[BaseEvent]] = set()
 
     @staticmethod
     async def connect_to(path: str) -> 'RemoteEndpoint':
         reader, writer = await asyncio.open_unix_connection(path)
         return RemoteEndpoint(reader, writer)
 
-    async def send_message(self, message: Broadcast) -> None:
+    async def send_message(self, message: Message) -> None:
+        is_response = message.config is not None and message.config.filter_event_id
+        item_allowed = type(message)
+
         await _write_message(self.writer, message)
         async with self._drain_lock:
             # Use a lock to serialize drain() calls. Circumvents this bug:
             # https://bugs.python.org/issue29930
             await self.writer.drain()
 
-    async def read_message(self) -> Broadcast:
+    async def read_message(self) -> Message:
         return await _read_message(self.reader)
 
     @property
@@ -96,17 +115,17 @@ class RemoteEndpoint:
         return not self.reader.at_eof()
 
 
-async def _read_message(reader: StreamReader) -> Broadcast:
+async def _read_message(reader: StreamReader) -> Message:
     raw_size = await reader.readexactly(4)
     size = int.from_bytes(raw_size, 'little')
     message = await reader.readexactly(size)
     obj = pickle.loads(message)
-    assert isinstance(obj, Broadcast)  # maybe this should be a user-friendly error?
+    assert isinstance(obj, Message)  # maybe this should be a user-friendly error?
     return obj
 
 
-async def _write_message(writer: StreamWriter, message: Broadcast) -> None:
-    assert isinstance(message, Broadcast)
+async def _write_message(writer: StreamWriter, message: Message) -> None:
+    assert isinstance(message, Message)
     pickled = pickle.dumps(message)
     size = len(pickled)
     writer.write(size.to_bytes(4, 'little'))
@@ -242,6 +261,7 @@ class Endpoint:
 
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
         remote = RemoteEndpoint(reader, writer)
+        await remote.send_message(SubscriptionsUpdated(self.subscribed_events))
         self._inbound_connections.add(remote)
         coro = asyncio.ensure_future(self._handle_client(remote))
         self._child_coros.add(coro)
@@ -251,7 +271,7 @@ class Endpoint:
             while self._running and remote.more_to_read:
                 message = await remote.read_message()
 
-                if isinstance(message, Broadcast):
+                if isinstance(message, Message):
                     await self._receiving_queue.put((message.event, message.config))
                 else:
                     self.logger.warning(
@@ -354,6 +374,22 @@ class Endpoint:
 
         remote = await RemoteEndpoint.connect_to(str(config.path))
         self._outbound_connections[config.name] = remote
+        coro = asyncio.ensure_future(self._listen_for_updates(remote))
+        self._child_coros.add(coro)
+
+    async def _listen_for_updates(self, remote: RemoteEndpoint) -> None:
+        # TODO: maybe _handle_server is better, for symmetry?
+        while self._running and remote.more_to_read:
+            message = await remote.read_message()
+
+            if isinstance(message, SubscriptionsUpdated):
+                self.logger.debug(f'remote subscription updated: {message.subscriptions}')
+                remote.event_filter = message.subscriptions
+            else:
+                self.logger.warning(
+                    f'[{self.ipc_path}] received unexpected message: {message}'
+                )
+        # TOOD: also remove ourselves from _outbound_connections
 
     def is_connected_to(self, endpoint_name: str) -> bool:
         return endpoint_name in self._outbound_connections
@@ -422,13 +458,28 @@ class Endpoint:
             # Internal events simply bypass going through the central event bus
             # and are directly put into the local receiving queue instead.
             self._internal_queue.put_nowait((item, config))
-        else:
-            # Broadcast to every connected Endpoint that is allowed to receive the event
-            compressed_item = self._compress_event(item)
-            for name, remote in self._outbound_connections.items():
-                allowed = (config is None) or config.allowed_to_receive(name)
-                if allowed:
-                    await remote.send_message(Broadcast(compressed_item, config))
+            return
+
+        # Broadcast to every connected Endpoint that is allowed to receive the event
+        compressed_item = self._compress_event(item)
+        for name, remote in self._outbound_connections.items():
+            if Endpoint._can_send_message_to_remote(item, config, name, remote):
+                await remote.send_message(Broadcast(compressed_item, config))
+
+    @staticmethod
+    def _can_send_message_to_remote(item: BaseEvent,
+                                    config: Optional[BroadcastConfig],
+                                    remote_name: str,
+                                    remote: RemoteEndpoint) -> bool:
+        is_response = config is not None and config.filter_event_id
+        passes_config = config is not None and config.allowed_to_receive(remote_name)
+        passes_filter = type(item) in remote.event_filter
+
+        if not passes_config:
+            return False
+
+        if is_response or passes_filter:
+            return True
 
     TResponse = TypeVar('TResponse', bound=BaseEvent)
 
