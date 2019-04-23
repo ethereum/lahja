@@ -75,12 +75,24 @@ class RemoteEndpoint:
         self.reader = reader
         self._drain_lock = asyncio.Lock()
 
+    @staticmethod
+    async def connect_to(path: str) -> 'RemoteEndpoint':
+        reader, writer = await asyncio.open_unix_connection(path)
+        return RemoteEndpoint(reader, writer)
+
     async def send_message(self, message: Broadcast) -> None:
         await _write_message(self.writer, message)
         async with self._drain_lock:
             # Use a lock to serialize drain() calls. Circumvents this bug:
             # https://bugs.python.org/issue29930
             await self.writer.drain()
+
+    async def read_message(self) -> Broadcast:
+        return await _read_message(self.reader)
+
+    @property
+    def more_to_read(self) -> bool:
+        return not self.reader.at_eof()
 
 
 async def _read_message(reader: StreamReader) -> Broadcast:
@@ -227,12 +239,13 @@ class Endpoint:
         self._server_running.set()
 
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
-        coro = asyncio.ensure_future(self._handle_client(reader, writer))
+        remote = RemoteEndpoint(reader, writer)
+        coro = asyncio.ensure_future(self._handle_client(remote))
         self._child_coros.add(coro)
 
-    async def _handle_client(self, reader: StreamReader, writer: StreamWriter) -> None:
-        while self._running and not reader.at_eof():
-            message = await _read_message(reader)
+    async def _handle_client(self, remote: RemoteEndpoint) -> None:
+        while self._running and remote.more_to_read:
+            message = await remote.read_message()
 
             if isinstance(message, Broadcast):
                 await self._receiving_queue.put((message.event, message.config))
@@ -324,8 +337,7 @@ class Endpoint:
             )
             return
 
-        reader, writer = await asyncio.open_unix_connection(str(config.path))
-        remote = RemoteEndpoint(reader, writer)
+        remote = await RemoteEndpoint.connect_to(str(config.path))
         self._connected_endpoints[config.name] = remote
 
     def is_connected_to(self, endpoint_name: str) -> bool:
