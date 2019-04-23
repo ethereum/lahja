@@ -395,7 +395,7 @@ class Endpoint:
                  exc_tb: Optional[TracebackType]) -> None:
         self.stop()
 
-    def broadcast(self, item: BaseEvent, config: Optional[BroadcastConfig] = None) -> None:
+    async def broadcast(self, item: BaseEvent, config: Optional[BroadcastConfig] = None) -> None:
         """
         Broadcast an instance of :class:`~lahja.misc.BaseEvent` on the event bus. Takes
         an optional second parameter of :class:`~lahja.misc.BroadcastConfig` to decide
@@ -413,7 +413,7 @@ class Endpoint:
             for name, remote in self._connected_endpoints.items():
                 allowed = (config is None) or config.allowed_to_receive(name)
                 if allowed:
-                    asyncio.ensure_future(remote.send_message(Broadcast(compressed_item, config)))
+                    await remote.send_message(Broadcast(compressed_item, config))
 
     TResponse = TypeVar('TResponse', bound=BaseEvent)
 
@@ -433,7 +433,7 @@ class Endpoint:
         future: asyncio.Future = asyncio.Future(loop=self.event_loop)
         self._futures[item._id] = future
 
-        self.broadcast(item, config)
+        await self.broadcast(item, config)
 
         future.add_done_callback(functools.partial(self._remove_cancelled_future, item._id))
 
