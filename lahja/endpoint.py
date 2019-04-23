@@ -82,7 +82,13 @@ Message.register(Broadcast)
 
 class SubscriptionsUpdated(NamedTuple):
     subscriptions: Set[Type[BaseEvent]]
+    response_expected: bool
 Message.register(SubscriptionsUpdated)
+
+
+class SubscriptionsAck:
+    pass
+Message.register(SubscriptionsAck)
 
 
 class Connection:
@@ -140,8 +146,13 @@ class InboundConnection:
         self.conn = conn
         self.new_msg_func = new_msg_func
 
-        self._coro = asyncio.ensure_future(self.run())
         self.logger = logging.getLogger('lahja.endpoint.InboundConnection')
+
+        self._coro = asyncio.ensure_future(self.run())
+        self._update_lock = asyncio.Lock()
+        self._received_response: asyncio.Event = None
+
+        # TODO: notify the inbound connection of our subscriptions!
 
     def stop(self) -> None:
         self._coro.cancel()
@@ -151,8 +162,14 @@ class InboundConnection:
         while self.conn.more_to_read:
             message = await self.conn.read_message()
 
-            if isinstance(message, Message):
+            if isinstance(message, Broadcast):
                 self.new_msg_func(message)
+            elif isinstance(message, SubscriptionsAck):
+                event = self._received_response
+                if event is None or event.is_set():
+                    self.logger.warning(f'received unexpected SuscriptionsAck')
+                    continue
+                event.set()
             else:
                 # TODO: could we somehow get the name?
                 self.logger.warning(f'received unexpected message: {message}')
@@ -160,8 +177,14 @@ class InboundConnection:
     async def notify_subscriptions_updated(self,
                                            subscriptions: Set[Type[BaseEvent]],
                                            block: bool = True) -> None:
-        await self.conn.send_message(SubscriptionsUpdated(subscriptions))
-        # TODO: also block until it confirms receipt
+        async with self._update_lock:
+            self._received_response = asyncio.Event()
+            try:
+                await self.conn.send_message(SubscriptionsUpdated(subscriptions, block))
+                if block:
+                    await self._received_response.wait()
+            finally:
+                self._received_response = None
 
 
 class OutboundConnection:
@@ -174,7 +197,7 @@ class OutboundConnection:
         self.subscribed_messages: Set[Type[BaseEvent]] = set()
 
         self._coro = asyncio.ensure_future(self.run())
-        self.logger: logging.getLogger('lahja.endpoint.OutboundConnection')
+        self.logger = logging.getLogger('lahja.endpoint.OutboundConnection')
 
     def stop(self) -> None:
         self._coro.cancel()
@@ -184,8 +207,9 @@ class OutboundConnection:
             message = await self.conn.read_message()
 
             if isinstance(message, SubscriptionsUpdated):
-                self.logger.debug(f'remote subscription updated: {message.subscriptions}')
                 self.subscribed_messages = message.subscriptions
+                if message.response_expected:
+                    await self.send_message(SubscriptionsAck())
             else:
                 self.logger.warning(
                     f'received unexpected message: {message}'
