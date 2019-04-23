@@ -1,5 +1,6 @@
 import asyncio
 from asyncio import (
+    AbstractEventLoop,
     StreamReader,
     StreamWriter,
 )
@@ -113,7 +114,7 @@ class Endpoint:
 
     _server_running: asyncio.Event
 
-    _loop: asyncio.AbstractEventLoop
+    _loop: Optional[asyncio.AbstractEventLoop]
 
     _has_snappy_support: Optional[bool] = None
 
@@ -126,6 +127,7 @@ class Endpoint:
         self._child_coros: Set[asyncio.Future] = set()
 
         self._running = False
+        self._loop = None
 
     @property
     def ipc_path(self) -> pathlib.Path:
@@ -290,9 +292,12 @@ class Endpoint:
         Connect to the given endpoints and await until all connections are established.
         """
         self._throw_if_already_connected(*endpoints)
+        loop = None
+        if self._loop:
+            loop = self.event_loop
         await asyncio.gather(
             *(self._await_connect_to_endpoint(endpoint) for endpoint in endpoints),
-            loop=self.event_loop
+            loop=cast(AbstractEventLoop, loop)
         )
 
     def connect_to_endpoints_nowait(self, *endpoints: ConnectionConfig) -> None:
