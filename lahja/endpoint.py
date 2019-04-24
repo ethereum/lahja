@@ -529,7 +529,7 @@ class Endpoint:
         for task in self._child_tasks:
             task.cancel()
         self._server.close()
-        os.unlink(self.ipc_path)
+        self.ipc_path.unlink()
 
     def __enter__(self) -> 'Endpoint':
         return self
