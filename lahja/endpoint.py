@@ -152,27 +152,29 @@ class InboundConnection:
         self._update_lock = asyncio.Lock()
         self._received_response: asyncio.Event = None
 
-        # TODO: notify the inbound connection of our subscriptions!
-
     def stop(self) -> None:
         self._coro.cancel()
 
     async def run(self) -> None:
         # TOOD: possibly notify Endpoint when we quit
-        while self.conn.more_to_read:
-            message = await self.conn.read_message()
+        try:
+            while self.conn.more_to_read:
+                message = await self.conn.read_message()
 
-            if isinstance(message, Broadcast):
-                self.new_msg_func(message)
-            elif isinstance(message, SubscriptionsAck):
-                event = self._received_response
-                if event is None or event.is_set():
-                    self.logger.warning(f'received unexpected SuscriptionsAck')
-                    continue
-                event.set()
-            else:
-                # TODO: could we somehow get the name?
-                self.logger.warning(f'received unexpected message: {message}')
+                if isinstance(message, Broadcast):
+                    self.new_msg_func(message)
+                elif isinstance(message, SubscriptionsAck):
+                    event = self._received_response
+                    if event is None or event.is_set():
+                        self.logger.warning(f'received unexpected SuscriptionsAck')
+                        continue
+                    event.set()
+                else:
+                    # TODO: could we somehow get the name?
+                    self.logger.warning(f'received unexpected message: {message}')
+        except asyncio.IncompleteReadError:
+            # the remote endpoint has disconnected from us
+            pass
 
     async def notify_subscriptions_updated(self,
                                            subscriptions: Set[Type[BaseEvent]],
@@ -204,6 +206,7 @@ class OutboundConnection:
 
         self._coro = asyncio.ensure_future(self.run())
         self.logger = logging.getLogger('lahja.endpoint.OutboundConnection')
+        self._received_subscription = asyncio.Condition()
 
     def stop(self) -> None:
         self._coro.cancel()
@@ -214,6 +217,8 @@ class OutboundConnection:
 
             if isinstance(message, SubscriptionsUpdated):
                 self.subscribed_messages = message.subscriptions
+                async with self._received_subscription:
+                    self._received_subscription.notify_all()
                 if message.response_expected:
                     await self.send_message(SubscriptionsAck())
             else:
@@ -234,6 +239,17 @@ class OutboundConnection:
 
     async def send_message(self, message: Message) -> None:
         await self.conn.send_message(message)
+
+    async def wait_until_subscription_received(self) -> None:
+        async with self._received_subscription:
+            await self._received_subscription.wait()
+
+    async def wait_until_subscribed_to(self, event: Type[BaseEvent]) -> None:
+        while True:
+            async with self._received_subscription:
+                if event in self.subscribed_messages:
+                    return
+                await self._received_subscription.wait()
 
 
 class Endpoint:
@@ -367,9 +383,9 @@ class Endpoint:
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:
         conn = Connection(reader, writer)
         remote = InboundConnection(conn, self.receive_message)
-        # await remote.notify_subscriptions_updated(self.subscribed_events)
         self._inbound_connections.add(remote)
-        # TODO: possibly remove from _inbound_connections when it exists
+        await remote.notify_subscriptions_updated(self.subscribed_events)
+        # TODO: possibly remove from _inbound_connections when it exits
 
     @property
     def subscribed_events(self) -> Set[Type[BaseEvent]]:
@@ -380,6 +396,26 @@ class Endpoint:
         "Tell all inbound connections of our new subscriptions"
         for inbound_connection in self._inbound_connections:
             await inbound_connection.notify_subscriptions_updated(self.subscribed_events)
+
+    async def wait_until_any_subscribed_to(self, event: Type[BaseEvent]) -> None:
+        """
+        blocks until an endpoint we've connected to wants our messages
+        """
+        while True:
+            if len(self._outbound_connections) == 0:
+                raise Exception('there are no outbound connections!')
+
+            for outbound in self._outbound_connections.values():
+                if event in outbound.subscribed_messages:
+                    return
+
+            coros = [
+                outbound.wait_until_subscribed_to(event)
+                for outbound in self._outbound_connections.values()
+            ]
+
+            done, pending = await asyncio.wait(coros, return_when=asyncio.FIRST_COMPLETED)
+            (coro.cancel() for coro in pending)
 
     def _compress_event(self, event: BaseEvent) -> Union[BaseEvent, bytes]:
         if self.has_snappy_support:
@@ -467,6 +503,7 @@ class Endpoint:
         conn = await Connection.connect_to(str(config.path))
         remote = OutboundConnection(config.name, conn)
         self._outbound_connections[config.name] = remote
+        await remote.wait_until_subscription_received()  # block until we know what it wants
 
     def is_connected_to(self, endpoint_name: str) -> bool:
         return endpoint_name in self._outbound_connections

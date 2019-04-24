@@ -107,22 +107,30 @@ class ConsumerProcess:
             await event_bus.start_serving(ConnectionConfig.from_name(name))
             await event_bus.connect_to_endpoints(ConnectionConfig.from_name(REPORTER_ENDPOINT))
 
-            ready_event.set()
+            # wait until the reporter is ready for us
+            await event_bus.wait_until_any_subscribed_to(TotalRecordedEvent)
 
-            counter = itertools.count(1)
-            stats = LocalStatistic()
-            async for event in event_bus.stream(PerfMeasureEvent):
-                stats.add(RawMeasureEntry(
-                    sent_at=event.sent_at,
-                    received_at=time.time()
-                ))
+            future = asyncio.ensure_future(ConsumerProcess.process_messages(event_bus, name, num_events))
+            await asyncio.sleep(0.02)  # give the coro a chance to start
+            ready_event.set()  # tell the driver we're ready
+            await future
 
-                if next(counter) == num_events:
-                    await event_bus.broadcast(
-                        TotalRecordedEvent(stats.crunch(event_bus.name)),
-                        BroadcastConfig(filter_endpoint=REPORTER_ENDPOINT)
-                    )
-                    break
+    @staticmethod
+    async def process_messages(event_bus: Endpoint, name: str, num_events: int) -> None:
+        counter = itertools.count(1)
+        stats = LocalStatistic()
+        async for event in event_bus.stream(PerfMeasureEvent):
+            stats.add(RawMeasureEntry(
+                sent_at=event.sent_at,
+                received_at=time.time()
+            ))
+
+            if next(counter) == num_events:
+                await event_bus.broadcast(
+                    TotalRecordedEvent(stats.crunch(event_bus.name)),
+                    BroadcastConfig(filter_endpoint=REPORTER_ENDPOINT)
+                )
+                break
 
     @staticmethod
     def launch(name: str, num_events: int, ready_event: Event) -> None:
