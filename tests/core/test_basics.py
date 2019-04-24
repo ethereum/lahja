@@ -79,6 +79,7 @@ async def test_stream_with_break(endpoint: Endpoint) -> None:
                 break
 
     asyncio.ensure_future(stream_response())
+    await asyncio.sleep(0.01)  # give this future a chance to run and subscribe
 
     # we broadcast one more item than what we consume and test for that
     for i in range(5):
@@ -103,6 +104,7 @@ async def test_stream_with_num_events(endpoint: Endpoint) -> None:
             stream_counter += 1
 
     asyncio.ensure_future(stream_response())
+    await asyncio.sleep(0.02)  # give the previous coro a chance to subscribe
 
     # we broadcast one more item than what we consume and test for that
     for i in range(3):
@@ -137,6 +139,7 @@ async def test_stream_can_get_cancelled(endpoint: Endpoint) -> None:
 
     stream_coro = asyncio.ensure_future(stream_response())
     cancel_coro = asyncio.ensure_future(cancel_soon())
+    await asyncio.sleep(0.02)  # give the previous coros a chance to boot
 
     for i in range(50):
         await endpoint.broadcast(DummyRequest())
@@ -165,6 +168,7 @@ async def test_stream_cancels_when_parent_task_is_cancelled(endpoint: Endpoint) 
             await asyncio.sleep(0.01)
 
     task = asyncio.ensure_future(stream_response())
+    await asyncio.sleep(0.01)  # give the previous coro a chance to be scheduled
 
     async def cancel_soon() -> None:
         while True:
@@ -197,6 +201,7 @@ async def test_wait_for(endpoint: Endpoint) -> None:
         received = request
 
     asyncio.ensure_future(stream_response())
+    await asyncio.sleep(0.01)  # give the previous coro a chance to subscribe
     await endpoint.broadcast(DummyRequest())
 
     await asyncio.sleep(0.01)

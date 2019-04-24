@@ -177,6 +177,11 @@ class InboundConnection:
     async def notify_subscriptions_updated(self,
                                            subscriptions: Set[Type[BaseEvent]],
                                            block: bool = True) -> None:
+        """
+        To make this easy to reason about requests to this inbound endpoint are
+        serialized. This way, even if the subscriptions are updated concurrently (by two
+        different coroutines), there's no chance of getting the messages mixed up.
+        """
         async with self._update_lock:
             self._received_response = asyncio.Event()
             try:
@@ -192,8 +197,9 @@ class OutboundConnection:
     An Endpoint this Endpoint has connected to. It sends SubscriptionsUpdated messages
     to this Endpoint.
     """
-    def __init__(self, conn: Connection) -> None:
+    def __init__(self, name: str, conn: Connection) -> None:
         self.conn = conn
+        self.name = name
         self.subscribed_messages: Set[Type[BaseEvent]] = set()
 
         self._coro = asyncio.ensure_future(self.run())
@@ -216,13 +222,18 @@ class OutboundConnection:
                 )
         # TOOD: also remove ourselves from _outbound_connections?
 
+    def can_send_item(self, item: BaseEvent, config: Optional[BroadcastConfig]) -> bool:
+        is_response = config is not None and config.filter_event_id
+        passes_config = config is None or config.allowed_to_receive(self.name)
+        passes_filter = type(item) in self.subscribed_messages
+
+        if not passes_config:
+            return False
+
+        return is_response or passes_filter
+
     async def send_message(self, message: Message) -> None:
         await self.conn.send_message(message)
-
-        # TODO:
-        # is_response = config is not None and config.filter_event_id
-        # passes_config = config is not None and config.allowed_to_receive(remote_name)
-        # passes_filter = type(item) in remote.event_filter
 
 
 class Endpoint:
@@ -454,7 +465,7 @@ class Endpoint:
             return
 
         conn = await Connection.connect_to(str(config.path))
-        remote = OutboundConnection(conn)
+        remote = OutboundConnection(config.name, conn)
         self._outbound_connections[config.name] = remote
 
     def is_connected_to(self, endpoint_name: str) -> bool:
@@ -531,8 +542,7 @@ class Endpoint:
         # Broadcast to every connected Endpoint that is allowed to receive the event
         compressed_item = self._compress_event(item)
         for name, remote in self._outbound_connections.items():
-            allowed = (config is None) or config.allowed_to_receive(name)
-            if allowed:
+            if remote.can_send_item(item, config):
                 await remote.send_message(Broadcast(compressed_item, config))
 
     TResponse = TypeVar('TResponse', bound=BaseEvent)
