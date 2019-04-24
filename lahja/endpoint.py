@@ -103,35 +103,28 @@ class Connection:
         return Connection(reader, writer)
 
     async def send_message(self, message: Message) -> None:
-        await _write_message(self.writer, message)
+        assert isinstance(message, Message)
+        pickled = pickle.dumps(message)
+        size = len(pickled)
+        self.writer.write(size.to_bytes(4, 'little'))
+        self.writer.write(pickled)
+
         async with self._drain_lock:
             # Use a lock to serialize drain() calls. Circumvents this bug:
             # https://bugs.python.org/issue29930
             await self.writer.drain()
 
     async def read_message(self) -> Message:
-        return await _read_message(self.reader)
+        raw_size = await self.reader.readexactly(4)
+        size = int.from_bytes(raw_size, 'little')
+        message = await self.reader.readexactly(size)
+        obj = pickle.loads(message)
+        assert isinstance(obj, Message)
+        return obj
 
     @property
     def more_to_read(self) -> bool:
         return not self.reader.at_eof()
-
-
-async def _read_message(reader: StreamReader) -> Message:
-    raw_size = await reader.readexactly(4)
-    size = int.from_bytes(raw_size, 'little')
-    message = await reader.readexactly(size)
-    obj = pickle.loads(message)
-    assert isinstance(obj, Message)  # maybe this should be a user-friendly error?
-    return obj
-
-
-async def _write_message(writer: StreamWriter, message: Message) -> None:
-    assert isinstance(message, Message)
-    pickled = pickle.dumps(message)
-    size = len(pickled)
-    writer.write(size.to_bytes(4, 'little'))
-    writer.write(pickled)
 
 
 MessageCallback = Callable[[BaseEvent], None]
@@ -139,8 +132,9 @@ MessageCallback = Callable[[BaseEvent], None]
 
 class InboundConnection:
     """
-    Other endpoints which have connected to this Endpint. SubscriptionsUpdated messages
-    are sent to it in order to tell it what to send.
+    An Endpoint might have several `InboundConnection`s, each of them represents an
+    Endpoint which has connected to the given Endpoint and is attempting to send it
+    messages.
     """
     def __init__(self, conn: Connection, new_msg_func: MessageCallback) -> None:
         self.conn = conn
@@ -149,14 +143,13 @@ class InboundConnection:
         self.logger = logging.getLogger('lahja.endpoint.InboundConnection')
 
         self._coro = asyncio.ensure_future(self.run())
-        self._update_lock = asyncio.Lock()
-        self._received_response: asyncio.Event = None
+        self._notify_lock = asyncio.Lock()
+        self._received_response = asyncio.Condition()
 
     def stop(self) -> None:
         self._coro.cancel()
 
     async def run(self) -> None:
-        # TOOD: possibly notify Endpoint when we quit
         try:
             while self.conn.more_to_read:
                 message = await self.conn.read_message()
@@ -164,40 +157,38 @@ class InboundConnection:
                 if isinstance(message, Broadcast):
                     self.new_msg_func(message)
                 elif isinstance(message, SubscriptionsAck):
-                    event = self._received_response
-                    if event is None or event.is_set():
-                        self.logger.warning(f'received unexpected SuscriptionsAck')
-                        continue
-                    event.set()
+                    async with self._received_response:
+                        self._received_response.notify_all()
                 else:
-                    # TODO: could we somehow get the name?
-                    self.logger.warning(f'received unexpected message: {message}')
+                    self.logger.error(f'received unexpected message: {message}')
         except asyncio.IncompleteReadError:
-            # the remote endpoint has disconnected from us
+            # the remote endpoint has disconnected
             pass
 
     async def notify_subscriptions_updated(self,
                                            subscriptions: Set[Type[BaseEvent]],
                                            block: bool = True) -> None:
         """
-        To make this easy to reason about requests to this inbound endpoint are
-        serialized. This way, even if the subscriptions are updated concurrently (by two
-        different coroutines), there's no chance of getting the messages mixed up.
+        Alert the Endpoint which has connected to us that our subscription set has
+        changed. If `block` is True then this function will block until the remote
+        endpoint has acknowledged the new subscription set. If `block` is False then this
+        function will return immediately after the send finishes.
         """
-        async with self._update_lock:
-            self._received_response = asyncio.Event()
-            try:
+        async with self._notify_lock:
+            # The lock ensures only one coroutine can notify this endpoint at any one time
+            # and that no replies are accidentally received by the wrong coroutines.
+            async with self._received_response:
                 await self.conn.send_message(SubscriptionsUpdated(subscriptions, block))
                 if block:
                     await self._received_response.wait()
-            finally:
-                self._received_response = None
 
 
 class OutboundConnection:
     """
-    An Endpoint this Endpoint has connected to. It sends SubscriptionsUpdated messages
-    to this Endpoint.
+    Represents a remote Endpoint (called {name}) which has been connected to. The remote
+    endpoint occasionally sends message "backwards" to the endpoint which connected to it.
+    Those messages (SubscriptionsUpdated) specify which kinds of messages the remote
+    Endpoint is subscribed to. All other messages should be dropped.
     """
     def __init__(self, name: str, conn: Connection) -> None:
         self.conn = conn
@@ -212,20 +203,24 @@ class OutboundConnection:
         self._coro.cancel()
 
     async def run(self) -> None:
-        while self.conn.more_to_read:
-            message = await self.conn.read_message()
+        try:
+            while self.conn.more_to_read:
+                message = await self.conn.read_message()
 
-            if isinstance(message, SubscriptionsUpdated):
+                if not isinstance(message, SubscriptionsUpdated):
+                    self.logger.error(
+                        f'Endpoint {name} sent back an unexpected message: {type(message)}'
+                    )
+                    return
+
                 self.subscribed_messages = message.subscriptions
                 async with self._received_subscription:
                     self._received_subscription.notify_all()
                 if message.response_expected:
                     await self.send_message(SubscriptionsAck())
-            else:
-                self.logger.warning(
-                    f'received unexpected message: {message}'
-                )
-        # TOOD: also remove ourselves from _outbound_connections?
+        except asyncio.IncompleteReadError:
+            # the remote endpoint has disconnected
+            pass
 
     def can_send_item(self, item: BaseEvent, config: Optional[BroadcastConfig]) -> bool:
         is_response = config is not None and config.filter_event_id
@@ -245,11 +240,8 @@ class OutboundConnection:
             await self._received_subscription.wait()
 
     async def wait_until_subscribed_to(self, event: Type[BaseEvent]) -> None:
-        while True:
-            async with self._received_subscription:
-                if event in self.subscribed_messages:
-                    return
-                await self._received_subscription.wait()
+        while event not in self.subscribed_messages:
+            await self.wait_until_subscription_received()
 
 
 class Endpoint:
