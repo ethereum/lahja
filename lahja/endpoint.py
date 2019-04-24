@@ -398,26 +398,6 @@ class Endpoint:
         for inbound_connection in self._inbound_connections.copy():
             await inbound_connection.notify_subscriptions_updated(self.subscribed_events)
 
-    async def wait_until_any_subscribed_to(self, event: Type[BaseEvent]) -> None:
-        """
-        blocks until an endpoint we've connected to wants our messages
-        """
-        while True:
-            if len(self._outbound_connections) == 0:
-                raise Exception('there are no outbound connections!')
-
-            for outbound in self._outbound_connections.values():
-                if event in outbound.subscribed_messages:
-                    return
-
-            coros = [
-                outbound.wait_until_subscribed_to(event)
-                for outbound in self._outbound_connections.values()
-            ]
-
-            done, pending = await asyncio.wait(coros, return_when=asyncio.FIRST_COMPLETED)
-            (coro.cancel() for coro in pending)
-
     def _compress_event(self, event: BaseEvent) -> Union[BaseEvent, bytes]:
         if self.has_snappy_support:
             import snappy

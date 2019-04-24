@@ -104,8 +104,8 @@ class ConsumerProcess:
             await event_bus.start_serving(ConnectionConfig.from_name(name))
             await event_bus.connect_to_endpoints(ConnectionConfig.from_name(REPORTER_ENDPOINT))
 
-            # wait until the reporter is ready for us
-            await event_bus.wait_until_any_subscribed_to(TotalRecordedEvent)
+            reporter = event_bus._outbound_connections[REPORTER_ENDPOINT]
+            await reporter.wait_until_subscribed_to(TotalRecordedEvent)
 
             counter = itertools.count(1)
             stats = LocalStatistic()
