@@ -8,7 +8,6 @@ from asyncio import (
 import functools
 import itertools
 import logging
-import os
 import pathlib
 import pickle
 from types import (
@@ -77,18 +76,24 @@ class Message(metaclass=abc.ABCMeta):
 class Broadcast(NamedTuple):
     event: Union[BaseEvent, bytes]
     config: Optional[BroadcastConfig]
-Message.register(Broadcast)
 
 
 class SubscriptionsUpdated(NamedTuple):
     subscriptions: Set[Type[BaseEvent]]
     response_expected: bool
-Message.register(SubscriptionsUpdated)
 
 
 class SubscriptionsAck:
     pass
+
+
+Message.register(Broadcast)
+Message.register(SubscriptionsUpdated)
 Message.register(SubscriptionsAck)
+
+
+# mypy doesn't appreciate the ABCMeta trick
+Msg = Union[Broadcast, SubscriptionsUpdated, SubscriptionsAck]
 
 
 class Connection:
@@ -102,7 +107,7 @@ class Connection:
         reader, writer = await asyncio.open_unix_connection(path)
         return Connection(reader, writer)
 
-    async def send_message(self, message: Message) -> None:
+    async def send_message(self, message: Msg) -> None:
         assert isinstance(message, Message)
         pickled = pickle.dumps(message)
         size = len(pickled)
@@ -127,16 +132,13 @@ class Connection:
         return not self.reader.at_eof()
 
 
-MessageCallback = Callable[[BaseEvent], None]
-
-
 class InboundConnection:
     """
     An Endpoint might have several `InboundConnection`s, each of them represents an
     Endpoint which has connected to the given Endpoint and is attempting to send it
     messages.
     """
-    def __init__(self, conn: Connection, new_msg_func: MessageCallback) -> None:
+    def __init__(self, conn: Connection, new_msg_func: Callable[[Broadcast], None]) -> None:
         self.conn = conn
         self.new_msg_func = new_msg_func
 
@@ -201,7 +203,7 @@ class OutboundConnection:
 
                 if not isinstance(message, SubscriptionsUpdated):
                     self.logger.error(
-                        f'Endpoint {name} sent back an unexpected message: {type(message)}'
+                        f'Endpoint {self.name} sent back an unexpected message: {type(message)}'
                     )
                     return
 
@@ -215,7 +217,7 @@ class OutboundConnection:
             pass
 
     def can_send_item(self, item: BaseEvent, config: Optional[BroadcastConfig]) -> bool:
-        is_response = config is not None and config.filter_event_id
+        is_response = config is not None and config.filter_event_id is not None
         passes_config = config is None or config.allowed_to_receive(self.name)
         passes_filter = type(item) in self.subscribed_messages
 
@@ -224,7 +226,7 @@ class OutboundConnection:
 
         return is_response or passes_filter
 
-    async def send_message(self, message: Message) -> None:
+    async def send_message(self, message: Msg) -> None:
         await self.conn.send_message(message)
 
     async def wait_until_subscription_received(self) -> None:
@@ -265,7 +267,7 @@ class Endpoint:
         self._handler: Dict[Type[BaseEvent], List[Callable[[BaseEvent], Any]]] = {}
         self._queues: Dict[Type[BaseEvent], List[asyncio.Queue]] = {}
 
-        self._child_tasks: Set[asyncio.Task] = set()
+        self._child_tasks: Set[asyncio.Future] = set()
 
         self._running = False
         self._loop = None
@@ -363,7 +365,7 @@ class Endpoint:
         )
         self._server_running.set()
 
-    def receive_message(self, message: Message) -> None:
+    def receive_message(self, message: Broadcast) -> None:
         self._receiving_queue.put_nowait((message.event, message.config))
 
     async def _accept_conn(self, reader: StreamReader, writer: StreamWriter) -> None:

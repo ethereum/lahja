@@ -2,9 +2,6 @@ import asyncio
 import itertools
 import logging
 import multiprocessing
-from multiprocessing.synchronize import (
-    Event,
-)
 import time
 from typing import (  # noqa: F401
     List,
