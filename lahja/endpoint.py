@@ -621,7 +621,7 @@ class Endpoint:
             self._handler[event_type].remove(casted_handler)
             # this is asynchronous because that's a better user experience than making
             # the user `await subscription.remove()`. This means this Endpoint will keep
-            # getting events for a little while after it stops listening for them, but
+            # getting events for a little while after it stops listening for them but
             # that's a performance problem, not a correctness problem.
             asyncio.ensure_future(self._notify_subscriptions_changed())
 
