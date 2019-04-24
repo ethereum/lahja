@@ -394,7 +394,8 @@ class Endpoint:
 
     async def _notify_subscriptions_changed(self) -> None:
         "Tell all inbound connections of our new subscriptions"
-        for inbound_connection in self._inbound_connections:
+        # make a copy so that the set doesn't change while we iterate over it
+        for inbound_connection in self._inbound_connections.copy():
             await inbound_connection.notify_subscriptions_updated(self.subscribed_events)
 
     async def wait_until_any_subscribed_to(self, event: Type[BaseEvent]) -> None:
@@ -579,6 +580,7 @@ class Endpoint:
         # Broadcast to every connected Endpoint that is allowed to receive the event
         compressed_item = self._compress_event(item)
         for name, remote in self._outbound_connections.items():
+            # TODO: do I also need a copy here?
             if remote.can_send_item(item, config):
                 await remote.send_message(Broadcast(compressed_item, config))
 

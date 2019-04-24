@@ -43,7 +43,6 @@ class DriverProcessConfig(NamedTuple):
     connected_endpoints: Tuple[ConnectionConfig, ...]
     throttle: float
     payload_bytes: int
-    ready_events: List[Event]
 
 
 class DriverProcess:
@@ -65,10 +64,6 @@ class DriverProcess:
         # logger = multiprocessing.log_to_stderr()
         # logger.setLevel(logging.INFO)
 
-        # wait until the reporter and all the consumers are ready
-        for event in config.ready_events:
-            event.wait()
-
         loop = asyncio.get_event_loop()
         loop.run_until_complete(DriverProcess.worker(config))
 
@@ -77,6 +72,9 @@ class DriverProcess:
         with Endpoint() as event_bus:
             await event_bus.start_serving(ConnectionConfig.from_name(DRIVER_ENDPOINT))
             await event_bus.connect_to_endpoints(*config.connected_endpoints)
+
+            for consumer in event_bus._outbound_connections.values():
+                await consumer.wait_until_subscribed_to(PerfMeasureEvent)
 
             payload = b'\x00' * config.payload_bytes
             for n in range(config.num_events):
@@ -88,21 +86,20 @@ class DriverProcess:
 
 class ConsumerProcess:
 
-    def __init__(self, name: str, num_events: int, ready_event: Event) -> None:
+    def __init__(self, name: str, num_events: int) -> None:
         self._name = name
         self._num_events = num_events
         self._process: Optional[multiprocessing.Process] = None
-        self._ready_event = ready_event
 
     def start(self) -> None:
         self._process = multiprocessing.Process(
             target=self.launch,
-            args=(self._name, self._num_events, self._ready_event)
+            args=(self._name, self._num_events)
         )
         self._process.start()
 
     @staticmethod
-    async def worker(name: str, num_events: int, ready_event: Event) -> None:
+    async def worker(name: str, num_events: int) -> None:
         with Endpoint() as event_bus:
             await event_bus.start_serving(ConnectionConfig.from_name(name))
             await event_bus.connect_to_endpoints(ConnectionConfig.from_name(REPORTER_ENDPOINT))
@@ -110,36 +107,29 @@ class ConsumerProcess:
             # wait until the reporter is ready for us
             await event_bus.wait_until_any_subscribed_to(TotalRecordedEvent)
 
-            future = asyncio.ensure_future(ConsumerProcess.process_messages(event_bus, name, num_events))
-            await asyncio.sleep(0.02)  # give the coro a chance to start
-            ready_event.set()  # tell the driver we're ready
-            await future
+            counter = itertools.count(1)
+            stats = LocalStatistic()
+            async for event in event_bus.stream(PerfMeasureEvent):
+                stats.add(RawMeasureEntry(
+                    sent_at=event.sent_at,
+                    received_at=time.time()
+                ))
+
+                if next(counter) == num_events:
+                    await event_bus.broadcast(
+                        TotalRecordedEvent(stats.crunch(event_bus.name)),
+                        BroadcastConfig(filter_endpoint=REPORTER_ENDPOINT)
+                    )
+                    break
 
     @staticmethod
-    async def process_messages(event_bus: Endpoint, name: str, num_events: int) -> None:
-        counter = itertools.count(1)
-        stats = LocalStatistic()
-        async for event in event_bus.stream(PerfMeasureEvent):
-            stats.add(RawMeasureEntry(
-                sent_at=event.sent_at,
-                received_at=time.time()
-            ))
-
-            if next(counter) == num_events:
-                await event_bus.broadcast(
-                    TotalRecordedEvent(stats.crunch(event_bus.name)),
-                    BroadcastConfig(filter_endpoint=REPORTER_ENDPOINT)
-                )
-                break
-
-    @staticmethod
-    def launch(name: str, num_events: int, ready_event: Event) -> None:
+    def launch(name: str, num_events: int) -> None:
         # UNCOMMENT FOR DEBUGGING
         # logger = multiprocessing.log_to_stderr()
         # logger.setLevel(logging.INFO)
 
         loop = asyncio.get_event_loop()
-        loop.run_until_complete(ConsumerProcess.worker(name, num_events, ready_event))
+        loop.run_until_complete(ConsumerProcess.worker(name, num_events))
 
 
 class ReportingProcessConfig(NamedTuple):
@@ -147,7 +137,6 @@ class ReportingProcessConfig(NamedTuple):
     num_events: int
     throttle: float
     payload_bytes: int
-    ready_event: Event
 
 
 class ReportingProcess:
@@ -173,11 +162,8 @@ class ReportingProcess:
                 ConnectionConfig.from_name(ROOT_ENDPOINT),
             )
 
-            config.ready_event.set()
-
             global_statistic = GlobalStatistic()
             async for event in event_bus.stream(TotalRecordedEvent):
-
                 global_statistic.add(event.total)
                 if len(global_statistic) == config.num_processes:
                     print_full_report(
