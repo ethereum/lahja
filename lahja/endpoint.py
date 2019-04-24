@@ -142,12 +142,8 @@ class InboundConnection:
 
         self.logger = logging.getLogger('lahja.endpoint.InboundConnection')
 
-        self._coro = asyncio.ensure_future(self.run())
         self._notify_lock = asyncio.Lock()
         self._received_response = asyncio.Condition()
-
-    def stop(self) -> None:
-        self._coro.cancel()
 
     async def run(self) -> None:
         try:
@@ -195,12 +191,8 @@ class OutboundConnection:
         self.name = name
         self.subscribed_messages: Set[Type[BaseEvent]] = set()
 
-        self._coro = asyncio.ensure_future(self.run())
         self.logger = logging.getLogger('lahja.endpoint.OutboundConnection')
         self._received_subscription = asyncio.Condition()
-
-    def stop(self) -> None:
-        self._coro.cancel()
 
     async def run(self) -> None:
         try:
@@ -272,6 +264,8 @@ class Endpoint:
         self._futures: Dict[Optional[str], asyncio.Future] = {}
         self._handler: Dict[Type[BaseEvent], List[Callable[[BaseEvent], Any]]] = {}
         self._queues: Dict[Type[BaseEvent], List[asyncio.Queue]] = {}
+
+        self._child_tasks: Set[asyncio.Task] = set()
 
         self._running = False
         self._loop = None
@@ -376,8 +370,14 @@ class Endpoint:
         conn = Connection(reader, writer)
         remote = InboundConnection(conn, self.receive_message)
         self._inbound_connections.add(remote)
+
+        task = asyncio.ensure_future(remote.run())
+        task.add_done_callback(lambda _: self._inbound_connections.remove(remote))
+        task.add_done_callback(self._child_tasks.remove)
+        self._child_tasks.add(task)
+
+        # the Endpoint on the other end blocks until it receives this message
         await remote.notify_subscriptions_updated(self.subscribed_events)
-        # TODO: possibly remove from _inbound_connections when it exits
 
     @property
     def subscribed_events(self) -> Set[Type[BaseEvent]]:
@@ -476,7 +476,14 @@ class Endpoint:
         conn = await Connection.connect_to(str(config.path))
         remote = OutboundConnection(config.name, conn)
         self._outbound_connections[config.name] = remote
-        await remote.wait_until_subscription_received()  # block until we know what it wants
+
+        task = asyncio.ensure_future(remote.run())
+        task.add_done_callback(lambda _: self._outbound_connections.pop(config.name))
+        task.add_done_callback(self._child_tasks.remove)
+        self._child_tasks.add(task)
+
+        # don't return control until the caller can safely call broadcast()
+        await remote.wait_until_subscription_received()
 
     def is_connected_to(self, endpoint_name: str) -> bool:
         return endpoint_name in self._outbound_connections
@@ -519,10 +526,8 @@ class Endpoint:
         self._running = False
         self._receiving_queue.put_nowait((TRANSPARENT_EVENT, None))
         self._internal_queue.put_nowait((TRANSPARENT_EVENT, None))
-        for connection in self._inbound_connections:
-            connection.stop()
-        for connection in self._outbound_connections.values():
-            connection.stop()
+        for task in self._child_tasks:
+            task.cancel()
         self._server.close()
         os.unlink(self.ipc_path)
 
