@@ -556,8 +556,8 @@ class Endpoint:
 
         # Broadcast to every connected Endpoint that is allowed to receive the event
         compressed_item = self._compress_event(item)
-        for name, remote in self._outbound_connections.items():
-            # TODO: do I also need a copy here?
+        for name, remote in list(self._outbound_connections.items()):
+            # list() makes a copy, so changes to _outbount_connections don't cause errors
             if remote.can_send_item(item, config):
                 await remote.send_message(Broadcast(compressed_item, config))
 
