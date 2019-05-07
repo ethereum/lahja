@@ -64,28 +64,21 @@ async def run():
     # For some reason, doing this work in the main process didn't end so well which is
     # why it was moved into a dedicated process. Notice that this will slightly skew results
     # as the reporter process will also receive events which we don't account for
-    reporter_ready_event = multiprocessing.Event()
     reporting_config = ReportingProcessConfig(
         num_events=args.num_events,
         num_processes=args.num_processes,
         throttle=args.throttle,
         payload_bytes=args.payload_bytes,
-        ready_event=reporter_ready_event,
     )
     reporter = ReportingProcess(reporting_config)
     reporter.start()
 
-    ready_events = [reporter_ready_event]
-
     for n in range(args.num_processes):
-        consumer_ready_event = multiprocessing.Event()
         consumer_process = ConsumerProcess(
             create_consumer_endpoint_name(n),
             args.num_events,
-            consumer_ready_event,
         )
         consumer_process.start()
-        ready_events.append(consumer_ready_event)
 
     # In this benchmark, this is the only process that is flooding events
     driver_config = DriverProcessConfig(
@@ -93,12 +86,12 @@ async def run():
         num_events=args.num_events,
         throttle=args.throttle,
         payload_bytes=args.payload_bytes,
-        ready_events=ready_events,
     )
     driver = DriverProcess(driver_config)
     driver.start()
 
     await root.wait_for(ShutdownEvent)
+    driver.stop()
     root.stop()
 
 

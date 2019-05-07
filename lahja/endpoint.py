@@ -35,6 +35,7 @@ from ._utils import (
 from .exceptions import (
     ConnectionAttemptRejected,
     NotServing,
+    ReaderAtEof,
     UnexpectedResponse,
 )
 from .misc import (
@@ -66,10 +67,6 @@ class ConnectionConfig(NamedTuple):
 class Broadcast(NamedTuple):
     event: Union[BaseEvent, bytes]
     config: Optional[BroadcastConfig]
-
-
-class ReaderAtEof(Exception):
-    pass
 
 
 class RemoteEndpoint:
@@ -223,13 +220,9 @@ class Endpoint:
         self._internal_queue = asyncio.Queue()
         self._receiving_queue = asyncio.Queue()
 
-        # Using `gather` (over e.g. `wait` or plain `ensure_future`) ensures that the inner futures
-        # are automatically cancelled as soon as the parent task is cancelled
-        asyncio.gather(
-            asyncio.ensure_future(self._connect_receiving_queue()),
-            asyncio.ensure_future(self._connect_internal_queue()),
-            asyncio.ensure_future(self._start_server()),
-        )
+        asyncio.ensure_future(self._connect_receiving_queue())
+        asyncio.ensure_future(self._connect_internal_queue())
+        asyncio.ensure_future(self._start_server())
 
         self._running = True
 
@@ -424,10 +417,18 @@ class Endpoint:
         else:
             # Broadcast to every connected Endpoint that is allowed to receive the event
             compressed_item = self._compress_event(item)
+            disconnected_endpoints = []
             for name, remote in self._connected_endpoints.items():
                 allowed = (config is None) or config.allowed_to_receive(name)
                 if allowed:
-                    await remote.send_message(Broadcast(compressed_item, config))
+                    try:
+                        await remote.send_message(Broadcast(compressed_item, config))
+                    except ConnectionResetError:
+                        self.logger.debug(f'Remote endpoint {name} no longer exists')
+                        # the remote has disconnected from us
+                        disconnected_endpoints.append(name)
+            for name in disconnected_endpoints:
+                del self._connected_endpoints[name]
 
     def broadcast_nowait(self,
                          item: BaseEvent,

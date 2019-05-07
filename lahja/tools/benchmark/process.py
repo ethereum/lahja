@@ -1,9 +1,7 @@
 import asyncio
+import itertools
 import logging
 import multiprocessing
-from multiprocessing.synchronize import (
-    Event,
-)
 import time
 from typing import (  # noqa: F401
     AsyncGenerator,
@@ -43,7 +41,6 @@ class DriverProcessConfig(NamedTuple):
     connected_endpoints: Tuple[ConnectionConfig, ...]
     throttle: float
     payload_bytes: int
-    ready_events: List[Event]
 
 
 class DriverProcess:
@@ -55,19 +52,21 @@ class DriverProcess:
     def start(self) -> None:
         self._process = multiprocessing.Process(
             target=self.launch,
-            args=(self._config,)
+            args=(self._config,),
+            daemon=True,
         )
         self._process.start()
+
+    def stop(self) -> None:
+        assert self._process is not None
+        self._process.terminate()
+        self._process.join(1)
 
     @staticmethod
     def launch(config: DriverProcessConfig) -> None:
         # UNCOMMENT FOR DEBUGGING
         # logger = multiprocessing.log_to_stderr()
         # logger.setLevel(logging.INFO)
-
-        # wait until the reporter and all the consumers are ready
-        for event in config.ready_events:
-            event.wait()
 
         loop = asyncio.get_event_loop()
         loop.run_until_complete(DriverProcess.worker(config))
@@ -78,37 +77,37 @@ class DriverProcess:
             await event_bus.start_serving(ConnectionConfig.from_name(DRIVER_ENDPOINT))
             await event_bus.connect_to_endpoints(*config.connected_endpoints)
 
+            counter = itertools.count()
             payload = b'\x00' * config.payload_bytes
-            for n in range(config.num_events):
+            while True:
                 await asyncio.sleep(config.throttle)
                 await event_bus.broadcast(
-                    PerfMeasureEvent(payload, n, time.time())
+                    PerfMeasureEvent(payload, next(counter), time.time())
                 )
 
 
 class ConsumerProcess:
 
-    def __init__(self, name: str, num_events: int, ready_event: Event) -> None:
+    def __init__(self, name: str, num_events: int) -> None:
         self._name = name
         self._num_events = num_events
         self._process: Optional[multiprocessing.Process] = None
-        self._ready_event = ready_event
 
     def start(self) -> None:
         self._process = multiprocessing.Process(
             target=self.launch,
-            args=(self._name, self._num_events, self._ready_event)
+            args=(self._name, self._num_events)
         )
         self._process.start()
 
     @staticmethod
-    def launch(name: str, num_events: int, ready_event: Event) -> None:
+    def launch(name: str, num_events: int) -> None:
         # UNCOMMENT FOR DEBUGGING
         # logger = multiprocessing.log_to_stderr()
         # logger.setLevel(logging.INFO)
 
         loop = asyncio.get_event_loop()
-        loop.run_until_complete(ConsumerProcess.worker(name, num_events, ready_event))
+        loop.run_until_complete(ConsumerProcess.worker(name, num_events))
 
     @staticmethod
     async def gen_with_timeout(generator: AsyncGenerator, timeout: int) -> AsyncGenerator:
@@ -122,28 +121,20 @@ class ConsumerProcess:
             pass
 
     @staticmethod
-    async def worker(name: str, num_events: int, ready_event: Event) -> None:
+    async def worker(name: str, num_events: int) -> None:
         with Endpoint() as event_bus:
             await event_bus.start_serving(ConnectionConfig.from_name(name))
             await event_bus.connect_to_endpoints(
                 ConnectionConfig.from_name(REPORTER_ENDPOINT)
             )
 
-            ready_event.set()
-
             stats = LocalStatistic()
-            events = ConsumerProcess.gen_with_timeout(
-                event_bus.stream(PerfMeasureEvent, num_events=num_events),
-                timeout=5
-            )
-            try:
-                async for event in events:
-                    stats.add(RawMeasureEntry(
-                        sent_at=event.sent_at,
-                        received_at=time.time()
-                    ))
-            except asyncio.TimeoutError:
-                print('Some messages from the consumer were dropped')
+            events = event_bus.stream(PerfMeasureEvent, num_events=num_events)
+            async for event in events:
+                stats.add(RawMeasureEntry(
+                    sent_at=event.sent_at,
+                    received_at=time.time()
+                ))
 
             await event_bus.broadcast(
                 TotalRecordedEvent(stats.crunch(event_bus.name)),
@@ -156,7 +147,6 @@ class ReportingProcessConfig(NamedTuple):
     num_events: int
     throttle: float
     payload_bytes: int
-    ready_event: Event
 
 
 class ReportingProcess:
@@ -189,8 +179,6 @@ class ReportingProcess:
             await event_bus.connect_to_endpoints(
                 ConnectionConfig.from_name(ROOT_ENDPOINT),
             )
-
-            config.ready_event.set()
 
             global_statistic = GlobalStatistic()
             events = event_bus.stream(TotalRecordedEvent, num_events=config.num_processes)
