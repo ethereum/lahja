@@ -116,7 +116,7 @@ class ConsumerProcess:
                     RawMeasureEntry(sent_at=event.sent_at, received_at=time.time())
                 )
 
-            await event_bus.wait_until_all_connections_subscribed_to(TotalRecordedEvent)
+            await event_bus.wait_until_all_remotes_subscribed_to(TotalRecordedEvent)
             await event_bus.broadcast(
                 TotalRecordedEvent(stats.crunch(event_bus.name)),
                 BroadcastConfig(filter_endpoint=REPORTER_ENDPOINT),

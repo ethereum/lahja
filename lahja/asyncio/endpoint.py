@@ -209,8 +209,12 @@ class RemoteEndpoint:
                 async with self._received_subscription:
                     self.subscribed_messages = message.subscriptions
                     self._received_subscription.notify_all()
-                    if message.response_expected:
-                        await self.send_message(SubscriptionsAck())
+                # The ack is sent after releasing the lock since we've already
+                # exited the code which actually updates the subscriptions and
+                # we are merely responding to the sender to acknowledge
+                # receipt.
+                if message.response_expected:
+                    await self.send_message(SubscriptionsAck())
             else:
                 self.logger.error(f"received unexpected message: {message}")
 
@@ -218,10 +222,11 @@ class RemoteEndpoint:
         self, subscriptions: Set[Type[BaseEvent]], block: bool = True
     ) -> None:
         """
-        Alert the ``Endpoint`` which has connected to us that our subscription set has
-        changed. If ``block`` is ``True`` then this function will block until the remote
-        endpoint has acknowledged the new subscription set. If ``block`` is ``False`` then this
-        function will return immediately after the send finishes.
+        Alert the endpoint on the other side of this connection that the local
+        subscriptions have changed. If ``block`` is ``True`` then this function
+        will block until the remote endpoint has acknowledged the new
+        subscription set. If ``block`` is ``False`` then this function will
+        return immediately after the send finishes.
         """
         # The extra lock ensures only one coroutine can notify this endpoint at any one time
         # and that no replies are accidentally received by the wrong
@@ -256,15 +261,6 @@ class RemoteEndpoint:
     async def wait_until_subscription_received(self) -> None:
         async with self._received_subscription:
             await self._received_subscription.wait()
-
-
-@asynccontextmanager  # type: ignore
-async def run_remote_endpoint(remote: RemoteEndpoint) -> AsyncIterable[RemoteEndpoint]:
-    await remote.start()
-    try:
-        yield remote
-    finally:
-        await remote.stop()
 
 
 TFunc = TypeVar("TFunc", bound=Callable[..., Any])
@@ -422,42 +418,20 @@ class AsyncioEndpoint(BaseEndpoint):
         async with self._subscription_updates_condition:
             while self.is_running:
                 await self._subscription_updates_condition.wait()
-                await self._do_notify_subscriptions_changed()
+                # make a copy so that the set doesn't change while we iterate over it
+                subscribed_events = self.subscribed_events
+                await asyncio.gather(
+                    *(
+                        remote.notify_subscriptions_updated(subscribed_events)
+                        for remote in itertools.chain(
+                            self._half_connections.copy(),
+                            self._full_connections.values(),
+                        )
+                    )
+                )
 
     def _notify_subscriptions_changed_nowait(self) -> None:
         self._subscription_updates_queue.put_nowait(None)
-
-    async def _do_notify_subscriptions_changed(self) -> None:
-        """
-        Tell all inbound connections of our new subscriptions
-        """
-        # make a copy so that the set doesn't change while we iterate over it
-        subscribed_events = self.subscribed_events
-        await asyncio.gather(
-            *(
-                remote.notify_subscriptions_updated(subscribed_events)
-                for remote in itertools.chain(
-                    self._half_connections.copy(), self._full_connections.values()
-                )
-            )
-        )
-
-    async def _connect_receiving_queue(self) -> None:
-        self._receiving_loop_running.set()
-        while self.is_running:
-            try:
-                (item, config) = await self._receiving_queue.get()
-            except RuntimeError as err:
-                # do explicit check since RuntimeError is a bit generic and we
-                # only want to catch the closed event loop case here.
-                if str(err) == "Event loop is closed":
-                    break
-                raise
-            try:
-                event = self._decompress_event(item)
-                await self._process_item(event, config)
-            except Exception:
-                traceback.print_exc()
 
     @check_event_loop
     async def start_server(self, ipc_path: Path) -> None:
@@ -484,7 +458,7 @@ class AsyncioEndpoint(BaseEndpoint):
         conn = Connection(reader, writer)
         remote = RemoteEndpoint(None, conn, self._receiving_queue.put)
 
-        task = asyncio.ensure_future(self._handle_client(remote))
+        task = asyncio.ensure_future(self._run_remote_endpoint(remote))
         task.add_done_callback(self._server_tasks.remove)
         task.add_done_callback(lambda _: self._half_connections.remove(remote))
         self._server_tasks.add(task)
@@ -502,10 +476,6 @@ class AsyncioEndpoint(BaseEndpoint):
         async with self._subscription_updates_condition:
             await remote.notify_subscriptions_updated(self.subscribed_events)
             await self._add_half_connection(remote)
-
-    async def _handle_client(self, remote: RemoteEndpoint) -> None:
-        async with run_remote_endpoint(remote):
-            await remote.wait_stopped()
 
     @property
     def subscribed_events(self) -> Set[Type[BaseEvent]]:
@@ -560,6 +530,23 @@ class AsyncioEndpoint(BaseEndpoint):
             else:
                 seen.add(config.name)
 
+    async def _connect_receiving_queue(self) -> None:
+        self._receiving_loop_running.set()
+        while self.is_running:
+            try:
+                (item, config) = await self._receiving_queue.get()
+            except RuntimeError as err:
+                # do explicit check since RuntimeError is a bit generic and we
+                # only want to catch the closed event loop case here.
+                if str(err) == "Event loop is closed":
+                    break
+                raise
+            try:
+                event = self._decompress_event(item)
+                await self._process_item(event, config)
+            except Exception:
+                traceback.print_exc()
+
     @check_event_loop
     async def connect_to_endpoints(self, *endpoints: ConnectionConfig) -> None:
         """
@@ -597,7 +584,7 @@ class AsyncioEndpoint(BaseEndpoint):
         conn = await Connection.connect_to(config.path)
         remote = RemoteEndpoint(config.name, conn, self._receiving_queue.put)
 
-        task = asyncio.ensure_future(self._handle_server(remote))
+        task = asyncio.ensure_future(self._run_remote_endpoint(remote))
         subscriptions_task = asyncio.ensure_future(
             self.watch_outbound_subscriptions(remote)
         )
@@ -624,9 +611,12 @@ class AsyncioEndpoint(BaseEndpoint):
             await remote.notify_subscriptions_updated(self.subscribed_events)
             await self._add_full_connection(remote)
 
-    async def _handle_server(self, remote: RemoteEndpoint) -> None:
-        async with run_remote_endpoint(remote):
+    async def _run_remote_endpoint(self, remote: RemoteEndpoint) -> None:
+        await remote.start()
+        try:
             await remote.wait_stopped()
+        finally:
+            await remote.stop()
 
     async def watch_outbound_subscriptions(self, outbound: RemoteEndpoint) -> None:
         while outbound in self._full_connections.values():
