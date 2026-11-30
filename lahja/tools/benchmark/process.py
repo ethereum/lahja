@@ -3,6 +3,7 @@ import itertools
 import logging
 import multiprocessing
 import os
+import random
 import signal
 import time
 from typing import Any, AsyncGenerator, List, NamedTuple, Optional, Tuple  # noqa: F401
@@ -97,7 +98,7 @@ class BroadcastDriver(BaseDriverProcess):
             )
 
         counter = itertools.count()
-        payload = b"\x00" * config.payload_bytes
+        payload = make_payload(config.payload_bytes)
         while True:
             await config.backend.sleep(config.throttle)
             await event_bus.broadcast(
@@ -116,12 +117,19 @@ class RequestDriver(BaseDriverProcess):
             )
 
         counter = itertools.count()
-        payload = b"\x00" * config.payload_bytes
+        payload = make_payload(config.payload_bytes)
         while True:
             await config.backend.sleep(config.throttle)
             await event_bus.request(
                 PerfMeasureRequest(payload, next(counter), time.time())
             )
+
+
+def make_payload(size: int) -> bytes:
+    # Pseudo-random bytes rather than zeros, so the payload is not trivially compressible
+    # or cache-friendly. Seeded by size so the benchmark is reproducible (#40).
+    rng = random.Random(size)
+    return bytes(rng.getrandbits(8) for _ in range(size))
 
 
 class ConsumerConfig(NamedTuple):
