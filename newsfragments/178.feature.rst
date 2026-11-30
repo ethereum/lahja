@@ -1,0 +1,1 @@
+Add ``FIRE_AND_FORGET_BROADCASTING``, a ready-made ``BroadcastConfig(require_subscriber=False)``, exported from the package root.
