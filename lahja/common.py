@@ -29,6 +29,12 @@ class Subscription:
     def unsubscribe(self) -> None:
         self._unsubscribe_fn()
 
+    def __enter__(self) -> "Subscription":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.unsubscribe()
+
 
 class BroadcastConfig:
     def __init__(
